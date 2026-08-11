@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1.7
+ARG CUDA_VERSION=12.8.1
+ARG UBUNTU_VERSION=24.04
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG LLAMA_CPP_COMMIT=a52077c4cabb4f3c0298329c9d2dd1324d5604cb
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake git ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN git clone --filter=blob:none https://github.com/ggml-org/llama.cpp.git \
+    && cd llama.cpp \
+    && git checkout "${LLAMA_CPP_COMMIT}"
+COPY patches/llama.cpp-mage-conversion.patch /tmp/mage.patch
+RUN cd llama.cpp && git apply /tmp/mage.patch
+RUN cmake -S llama.cpp -B llama.cpp/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_NATIVE=OFF \
+        -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON \
+    && cmake --build llama.cpp/build --target llama-server llama-cli llama-bench llama-quantize
+
+FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates libgomp1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 llama
+COPY --from=build /src/llama.cpp/build/bin/ /opt/llama/bin/
+ENV PATH=/opt/llama/bin:${PATH}
+USER llama
+EXPOSE 8080
+ENTRYPOINT ["llama-server"]

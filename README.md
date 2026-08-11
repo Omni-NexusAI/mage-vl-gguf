@@ -30,6 +30,28 @@ to an unrelated projector implementation.
 Weights are intentionally not stored in Git. Upload them to a Hugging Face
 model repository and replace `YOUR_ORG/Mage-VL-GGUF` below with its name.
 
+## Docker: llama.cpp server
+
+The included images compile the pinned llama.cpp revision and all native
+runtime dependencies. Put a backbone GGUF in `models/`, then start the Vulkan
+server:
+
+```bash
+cp .env.example .env
+docker compose --profile vulkan build vulkan
+docker compose --profile vulkan up -d vulkan
+curl http://localhost:8080/health
+```
+
+The default configuration exposes only `/dev/dri/renderD128` to the container,
+so another Vulkan GPU is not visible. Verify that node against its PCI address
+before first use. An NVIDIA image is available with `--profile cuda`; it needs
+the NVIDIA Container Toolkit on the host. See [docker/README.md](docker/README.md).
+
+This server currently exposes the language backbone. It does not make the Mage
+vision projector executable in llama.cpp; use the Transformers path below for
+images and videos.
+
 ## Full image/video inference: ROCm
 
 Requirements: Python 3.12, PyTorch 2.9 or newer built for the installed ROCm,

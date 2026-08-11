@@ -1,0 +1,55 @@
+name: mage-vl-gguf
+
+services:
+  vulkan:
+    profiles: [vulkan]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.vulkan
+    image: mage-vl-llama-vulkan:local
+    devices:
+      - ${VULKAN_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128
+    volumes:
+      - ${MODEL_DIR:-./models}:/models:ro
+    ports:
+      - "8080:8080"
+    command:
+      - --model
+      - /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --n-gpu-layers
+      - "99"
+      - --ctx-size
+      - ${LLAMA_ARG_CTX_SIZE:-8192}
+      - --flash-attn
+      - on
+    restart: unless-stopped
+
+  cuda:
+    profiles: [cuda]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.cuda
+    image: mage-vl-llama-cuda:local
+    gpus: all
+    volumes:
+      - ${MODEL_DIR:-./models}:/models:ro
+    ports:
+      - "8080:8080"
+    command:
+      - --model
+      - /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --n-gpu-layers
+      - "99"
+      - --ctx-size
+      - ${LLAMA_ARG_CTX_SIZE:-8192}
+      - --flash-attn
+      - on
+    restart: unless-stopped

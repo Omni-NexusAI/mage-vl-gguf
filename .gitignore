@@ -1,7 +1,8 @@
 models/
 *.gguf
+models/
+.env
 .venv/
 build/
 __pycache__/
 *.pyc
-
