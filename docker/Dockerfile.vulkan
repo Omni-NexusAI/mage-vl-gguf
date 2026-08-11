@@ -5,7 +5,7 @@ FROM ubuntu:${UBUNTU_VERSION} AS build
 ARG DEBIAN_FRONTEND=noninteractive
 ARG LLAMA_CPP_COMMIT=a52077c4cabb4f3c0298329c9d2dd1324d5604cb
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates cmake git glslc libvulkan-dev ninja-build \
+        build-essential ca-certificates cmake git glslc libvulkan-dev ninja-build spirv-headers \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 RUN git clone --filter=blob:none https://github.com/ggml-org/llama.cpp.git \
