@@ -283,6 +283,30 @@ official Transformers model and ran in BF16 on ROCm; they were not executed by
 a native llama.cpp Mage-ViT graph. The Hugging Face model card contains the
 protocol summary and checksums.
 
+## Native image/video speed
+
+Radeon AI PRO R9700, Vulkan0, one llama-server slot, full offload, Flash
+Attention, prompt caching disabled. Each result is the mean of ten measured
+requests after an independent sanity check and warm-up. Prompts and generation
+settings match the quality protocol: official MMBench/Video-MME prompts,
+Video-MME tc32 codec canvases, no subtitles, `max_tokens=8`, greedy decoding.
+
+| Backbone + vision | Media | Mean tokens | Prefill ms / tok/s | Decode ms / tok/s | Wall time |
+|---|---|---:|---:|---:|---:|
+| Q8 + Q8 | image | 260 | 114.65 / **2,299.63** | 10.90 / 183.50 | 136.67 ms |
+| Q4 + Q8 | image | 260 | 117.78 / 2,244.52 | 7.54 / **265.20** | 136.35 ms |
+| Q8 + F16 | image | 260 | 116.23 / 2,270.13 | 10.99 / 182.09 | 138.05 ms |
+| Q4 + F16 | image | 260 | 118.59 / 2,231.73 | 7.56 / 264.55 | 137.25 ms |
+| Q8 + Q8 | video | 5,130 | 2,083.43 / **2,467.16** | 18.06 / 144.28 | 2,496.63 ms |
+| Q4 + Q8 | video | 5,130 | 2,111.12 / 2,434.54 | 15.54 / **204.16** | 2,523.88 ms |
+| Q8 + F16 | video | 5,130 | 2,099.82 / 2,447.48 | 18.16 / 143.52 | 2,513.67 ms |
+| Q4 + F16 | video | 5,130 | 2,126.09 / 2,417.17 | 15.51 / 204.14 | 2,538.60 ms |
+
+All eight image/video sanity gates returned a valid single choice and the
+expected answer before measurement. Every published request had `cache_n=0`;
+this is important because caching visual token positions across different media
+would produce deceptively high and invalid throughput.
+
 ## Native clean-room sanity result
 
 On 2026-08-11 the Vulkan image was rebuilt from the repository in a clean
