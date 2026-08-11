@@ -9,9 +9,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates cmake git ninja-build \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+ENV LIBRARY_PATH=/usr/local/cuda/targets/x86_64-linux/lib/stubs:${LIBRARY_PATH}
+ENV LDFLAGS=-Wl,-rpath-link,/usr/local/cuda/targets/x86_64-linux/lib/stubs
 RUN git clone --filter=blob:none https://github.com/ggml-org/llama.cpp.git \
     && cd llama.cpp \
     && git checkout "${LLAMA_CPP_COMMIT}"
+RUN ln -s libcuda.so /usr/local/cuda/targets/x86_64-linux/lib/stubs/libcuda.so.1
 RUN cmake -S llama.cpp -B llama.cpp/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_NATIVE=OFF \
         -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON \

@@ -50,6 +50,11 @@ container. On failure, run `docker compose --profile vulkan logs vulkan`.
 
 ## NVIDIA / CUDA
 
+The first CUDA image build downloads roughly 5 GB of NVIDIA base layers and
+compiles a broad set of CUDA architectures; several minutes is normal even on
+a fast host. Building the image does not require a physical NVIDIA GPU, but
+running it requires a compatible driver and NVIDIA Container Toolkit.
+
 Install the NVIDIA Container Toolkit on the host, then:
 
 ```bash
