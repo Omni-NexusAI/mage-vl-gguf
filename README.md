@@ -54,6 +54,7 @@ Run an image:
 
 ```bash
 python models/Mage-VL/inference.py \
+  --mode offline \
   --model models/Mage-VL \
   --image image.jpg \
   --question "Describe the image."
@@ -64,6 +65,7 @@ Run codec-native video tc32:
 ```bash
 export ONLINE_CODEC_CACHE_DIR="$PWD/cache/codec-video-prep-0.2.5"
 python models/Mage-VL/inference.py \
+  --mode offline \
   --model models/Mage-VL \
   --video video.mp4 \
   --video-backend codec \
@@ -91,7 +93,7 @@ source .venv/bin/activate
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 hf download microsoft/Mage-VL --local-dir models/Mage-VL
-python models/Mage-VL/inference.py --model models/Mage-VL \
+python models/Mage-VL/inference.py --mode offline --model models/Mage-VL \
   --image image.jpg --question "Describe the image."
 ```
 
@@ -150,4 +152,3 @@ Mage-ViT. See the companion benchmark repository for full quality results.
 Mage-VL is Apache-2.0 licensed. llama.cpp is MIT licensed. This repository
 contains integration patches and documentation; the upstream licenses continue
 to apply to their respective code and model artifacts.
-
