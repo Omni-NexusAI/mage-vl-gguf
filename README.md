@@ -27,8 +27,9 @@ to an unrelated projector implementation.
 | `mage-vit-mmproj-Q8_0.gguf` | 353 MB | Compact vision weights |
 | `mage-vit-mmproj-F16.gguf` | 661 MB | Maximum vision fidelity |
 
-Weights are intentionally not stored in Git. Upload them to a Hugging Face
-model repository and replace `YOUR_ORG/Mage-VL-GGUF` below with its name.
+Weights are intentionally not stored in Git. All four release artifacts are in
+the private [JohnTdi/Mage-VL-GGUF](https://huggingface.co/JohnTdi/Mage-VL-GGUF)
+model repository.
 
 ## Docker: llama.cpp server
 
@@ -167,7 +168,12 @@ Flash Attention enabled:
 | Q4_K_M | 5,482 tok/s | 178.41 tok/s |
 
 These figures measure the Qwen3 language backbone, not codec preprocessing or
-Mage-ViT. See the companion benchmark repository for full quality results.
+Mage-ViT. Quality validation used the complete MMBench EN dev set (4,329
+records), Video-MME tc32 without subtitles (2,700 questions), WikiText-2 and a
+nine-image numerical vision comparison. Q8 + vision Q8 scored 84.36% MMBench
+CircularEval and 63.33% Video-MME, versus 84.19% measured and 64.00% published
+for BF16. The full protocol and tables are included in the Hugging Face model
+card.
 
 ## License and upstream projects
 
