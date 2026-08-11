@@ -37,17 +37,23 @@ Weights are intentionally not stored in Git. All four release artifacts are in
 the private [JohnTdi/Mage-VL-GGUF](https://huggingface.co/JohnTdi/Mage-VL-GGUF)
 model repository.
 
-## Docker: llama.cpp server
+## Quick start: native llama.cpp server
 
 The included images compile a pinned llama.cpp revision, apply the Mage-ViT
 runtime patch, and include the image/video dependencies.
 
+This repository is the complete runtime distribution: Docker clones pinned
+llama.cpp, applies `patches/llama.cpp-mage-runtime.patch`, compiles it, and
+starts `llama-server` with both GGUF files. A separate llama.cpp fork checkout
+is not required.
+
 Requirements: Linux, Git, Python 3 with `venv` and `pip`, Docker Engine, and
-Docker Compose 2.30 or newer. First download one working language-backbone
-file. While the repositories are private, your Hugging Face account must be
-granted access:
+Docker Compose 2.30 or newer. Start from an empty directory:
 
 ```bash
+git clone https://github.com/JohnTDI-cpu/mage-vl-gguf.git
+cd mage-vl-gguf
+
 python3 -m venv .hf-venv
 .hf-venv/bin/pip install "huggingface_hub>=0.34"
 .hf-venv/bin/hf auth login
@@ -61,6 +67,44 @@ docker compose --profile vulkan up -d --build --wait vulkan
 curl --fail http://localhost:8080/health
 ```
 
+The first build compiles our patched llama.cpp and may take several minutes.
+When `/health` succeeds, test real vision inference—not only text:
+
+```bash
+python3 examples/image_request.py ./your-image.jpg \
+  "Is there a person in this image? Answer yes or no."
+```
+
+Stop the service with `docker compose --profile vulkan down`. Subsequent starts
+can omit `--build`:
+
+```bash
+docker compose --profile vulkan up -d --wait vulkan
+```
+
+### Choose a quantization
+
+Set the pair in `.env`; all four combinations are supported:
+
+```dotenv
+# Highest GGUF quality
+GGUF_FILE=mage-vl-backbone-Q8_0.gguf
+MMPROJ_FILE=mage-vit-mmproj-F16.gguf
+
+# Recommended compact setup
+# GGUF_FILE=mage-vl-backbone-Q4_K_M.gguf
+# MMPROJ_FILE=mage-vit-mmproj-Q8_0.gguf
+```
+
+Download every variant if you want to switch without downloading later:
+
+```bash
+.hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
+  mage-vl-backbone-Q8_0.gguf mage-vl-backbone-Q4_K_M.gguf \
+  mage-vit-mmproj-Q8_0.gguf mage-vit-mmproj-F16.gguf \
+  --local-dir models
+```
+
 The API binds to `127.0.0.1` by default because llama-server has no
 authentication in this configuration. To expose it deliberately, set
 `HOST_BIND` in `.env` and protect it with a firewall or authenticated reverse
@@ -72,9 +116,30 @@ before first use. If you change `VULKAN_DEVICE`, derive `RENDER_GID` from that
 same node. An NVIDIA image is available with `--profile cuda`; it needs the
 NVIDIA Container Toolkit. See [docker/README.md](docker/README.md).
 
-The resulting OpenAI-compatible server accepts images through `image_url`.
-For MP4 sanity tests use the included `llama-mtmd-cli`; `ffmpeg`/`ffprobe` are
-already present in the image.
+The OpenAI-compatible endpoint is `/v1/chat/completions` and accepts images as
+HTTP URLs or base64 `data:` URLs in `image_url`. For application integration,
+keep the server loaded and send successive camera frames to this endpoint.
+
+### Native MP4 test
+
+The image contains `llama-mtmd-cli`, `ffmpeg`, and `ffprobe`. Stop the server to
+free its VRAM, then run a video directly with the same compiled runtime:
+
+```bash
+docker compose --profile vulkan stop vulkan
+docker run --rm \
+  --device /dev/dri/renderD128:/dev/dri/renderD128 \
+  --group-add "$(stat -c '%g' /dev/dri/renderD128)" \
+  -v "$PWD/models:/models:ro" -v "$PWD:/work:ro" \
+  --entrypoint llama-mtmd-cli mage-vl-llama-vulkan:local \
+  -m /models/mage-vl-backbone-Q8_0.gguf \
+  --mmproj /models/mage-vit-mmproj-Q8_0.gguf \
+  --image /work/your-video.mp4 \
+  -p "Describe the important events in temporal order." -c 8192 -n 256
+```
+
+Restart the API afterward with
+`docker compose --profile vulkan up -d --wait vulkan`.
 
 ## Reference BF16 image/video inference: ROCm
 

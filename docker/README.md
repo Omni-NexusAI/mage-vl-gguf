@@ -11,8 +11,10 @@ vision tensors execute directly from GGUF without conversion back to BF16.
 - AMD: host `amdgpu` driver and a Vulkan-capable `/dev/dri/renderD*` node
 - NVIDIA: current driver and NVIDIA Container Toolkit
 
-Download a backbone and matching vision projector before starting a service. Private repositories require
-access to be granted to your Hugging Face account:
+Clone this repository first. Docker applies the included runtime patch to the
+pinned llama.cpp source automatically; users do not need a separate fork.
+Download a backbone and matching vision projector before starting a service.
+Private repositories require access to be granted to your Hugging Face account:
 
 ```bash
 python3 -m venv .hf-venv
@@ -80,3 +82,15 @@ curl http://localhost:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"mage-vl","messages":[{"role":"user","content":"Say hello."}],"max_tokens":32}'
 ```
+
+## Test an image
+
+From the repository root:
+
+```bash
+python3 examples/image_request.py ./your-image.jpg "Describe this image."
+```
+
+This sends an OpenAI-compatible `image_url` data URI to the already loaded
+server. A successful text-only completion does not verify Mage-ViT, so use this
+image check after every new installation.
