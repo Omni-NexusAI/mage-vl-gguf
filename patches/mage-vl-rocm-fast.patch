@@ -1,15 +1,15 @@
 --- a/modeling_mage_vl.py
 +++ b/modeling_mage_vl.py
 @@ -5,6 +5,7 @@
- 
+
  import torch
  import torch.nn as nn
 +import torch.nn.functional as F
  from torch.nn import LayerNorm
- 
+
  from transformers import AutoModel
 @@ -245,10 +246,15 @@
- 
+
      def forward(self, hidden_states: torch.FloatTensor) -> torch.Tensor:
          target_dtype = self.patch_embedding.weight.dtype
 -        hidden_states = hidden_states.view(-1, self.in_channels, self.patch_size, self.patch_size)
@@ -25,8 +25,8 @@
 +        patches = hidden_states.reshape(-1, self.in_channels * self.patch_size * self.patch_size)
 +        weight = self.patch_embedding.weight.reshape(self.embed_dim, -1)
 +        return F.linear(patches.to(dtype=target_dtype), weight, self.patch_embedding.bias)
- 
- 
+
+
  # ---------------------------------------------------------------------------
 @@ -722,10 +728,20 @@
          total_patches: int,
@@ -49,7 +49,7 @@
 +            if expected != total_patches:
 +                raise ValueError(f"grid_thw describes {expected} patches, received {total_patches}")
 +            return None, None
- 
+
          if device is None:
              device = grid_thw.device
 @@ -905,17 +921,15 @@
@@ -62,7 +62,7 @@
              cu_seqlens=cu_seqlens,
              max_seqlen=max_seqlen,
          )
- 
+
 -        # Use second-to-last layer output for better feature representation
 -        if encoder_outputs.hidden_states is not None and len(encoder_outputs.hidden_states) >= 2 and not skip_merger:
 -            sequence_output = encoder_outputs.hidden_states[-1]
@@ -71,6 +71,88 @@
 +        # The checkpoint uses the final encoder output.  Avoid retaining all 25
 +        # activation tensors during inference merely to retrieve that same value.
 +        sequence_output = encoder_outputs.last_hidden_state
- 
+
          # Post-Norm
          if self.layernorm_post is not None:
+diff --git a/inference.py b/inference.py
+index 770e36e..1c3b7a9 100755
+--- a/inference.py
++++ b/inference.py
+@@ -39,6 +39,45 @@ def sample_video(video: str, num_frames: int):
+     return frames
+
+
++def _replace_tensor(module, dotted_name, value, parameter):
++    parts = dotted_name.split(".")
++    parent = module
++    for part in parts[:-1]:
++        parent = getattr(parent, part)
++    if parameter:
++        old = parent._parameters[parts[-1]]
++        parent._parameters[parts[-1]] = type(old)(value, requires_grad=old.requires_grad)
++    else:
++        parent._buffers[parts[-1]] = value
++
++
++def _move_group_coalesced(module, device):
++    import torch
++    for is_parameter, named in (
++        (True, list(module.named_parameters(recurse=True))),
++        (False, list(module.named_buffers(recurse=True))),
++    ):
++        by_dtype = {}
++        for name, value in named:
++            by_dtype.setdefault(value.dtype, []).append((name, value))
++        for dtype, entries in by_dtype.items():
++            cpu_flat = torch.cat([value.detach().reshape(-1) for _, value in entries])
++            gpu_flat = cpu_flat.to(device=device, dtype=dtype)
++            offset = 0
++            for name, old in entries:
++                count = old.numel()
++                _replace_tensor(module, name, gpu_flat[offset:offset + count].view(old.shape), is_parameter)
++                offset += count
++
++
++def _fast_move_model(model, device):
++    groups = [model.model.visual, model.model.language_model.embed_tokens]
++    groups.extend(model.model.language_model.layers)
++    groups.extend([model.model.language_model.norm, model.lm_head])
++    for group in groups:
++        _move_group_coalesced(group, device)
++
++
+ def run_offline(args):
+     import os
+     import torch
+@@ -53,8 +92,10 @@ def run_offline(args):
+             model_path = snapshot_download(args.model)
+     processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+     model = AutoModelForCausalLM.from_pretrained(
+-        model_path, trust_remote_code=True, torch_dtype="auto", device_map="auto"
++        model_path, trust_remote_code=True, dtype=torch.bfloat16,
++        low_cpu_mem_usage=True,
+     ).eval()
++    _fast_move_model(model, args.device)
+     media_type = "image" if args.image else "video"
+     messages = [{"role": "user", "content": [
+         {"type": media_type}, {"type": "text", "text": args.question},
+@@ -146,6 +187,7 @@ def main():
+     parser.add_argument("--question", default="Describe this media.")
+     parser.add_argument("--model", default="microsoft/Mage-VL")
+     parser.add_argument("--max-new-tokens", type=int, default=256)
++    parser.add_argument("--device", default="cuda:0")
+     parser.add_argument("--base-url", default="http://localhost:30000/v1")
+     parser.add_argument("--api-key", default="EMPTY")
+     args = parser.parse_args()
+diff --git a/processing_mage_vl.py b/processing_mage_vl.py
+index 7b2c429..9729443 100644
+--- a/processing_mage_vl.py
++++ b/processing_mage_vl.py
+@@ -116,7 +116,7 @@ class MageVLProcessor(ProcessorMixin):
+         # Drop kwargs that AutoProcessor injects but downstream constructors
+         # don't accept (e.g. _from_auto / trust_remote_code propagation).
+         kwargs.pop("_from_auto", None)
+-        kwargs.pop("trust_remote_code", None)
++        kwargs["trust_remote_code"] = True
+         kwargs.pop("code_revision", None)
+         codec_config_override = kwargs.pop("codec_config", None)

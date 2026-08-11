@@ -79,15 +79,16 @@ images and videos.
 
 ## Full image/video inference: ROCm
 
-Tested with Python 3.12 and PyTorch 2.9.1 built for ROCm 7.2. Install the PyTorch
-build recommended by the [official PyTorch selector](https://pytorch.org/get-started/locally/)
-for your ROCm/driver combination before the remaining dependencies, and verify
-that the selected GPU is visible:
+Tested with Python 3.12 and AMD's PyTorch 2.9.1 build for ROCm 7.2.1. The exact
+clean-room installation used on Ubuntu 24.04 is below. For another ROCm release,
+select matching wheels from the [official AMD instructions](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/native_linux/install-pytorch.html).
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-# Run the selector's ROCm pip command here before continuing.
+pip install --upgrade pip wheel
+pip install torch==2.9.1 torchvision==0.24.0 \
+  -f https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.1/
 pip install -r requirements.txt
 python -c 'import torch; print(torch.__version__, torch.cuda.get_device_name(0))'
 hf download microsoft/Mage-VL --local-dir models/Mage-VL
@@ -106,6 +107,7 @@ Run an image:
 python models/Mage-VL/inference.py \
   --mode offline \
   --model models/Mage-VL \
+  --device cuda:0 \
   --image image.jpg \
   --question "Describe the image."
 ```
@@ -117,6 +119,7 @@ export ONLINE_CODEC_CACHE_DIR="$PWD/cache/codec-video-prep-0.2.5"
 python models/Mage-VL/inference.py \
   --mode offline \
   --model models/Mage-VL \
+  --device cuda:0 \
   --video video.mp4 \
   --video-backend codec \
   --codec-engine traditional \
@@ -126,7 +129,10 @@ python models/Mage-VL/inference.py \
 
 `codec-video-prep>=0.2.5` is mandatory. Version 0.2.0 generated incompatible
 canvases and reduced Video-MME accuracy from about 64% to about 40%. Use a new
-cache directory after every incompatible preprocessor upgrade.
+cache directory after every incompatible preprocessor upgrade. The traditional
+codec-native path requires H.264 or HEVC input and the `cv-preinfer` executable
+installed by `codec-video-prep`; activate the venv so it is on `PATH`. MPEG-4
+Part 2 (`mp4v`) is not supported by this path—transcode it or use `--video-backend frames`.
 
 On a multi-GPU ROCm host, PyTorch still spells HIP devices as `cuda:N`. Pin by
 PCI address when Vulkan and ROCm enumerate cards differently.
@@ -159,6 +165,9 @@ The patch targets llama.cpp commit
 `a52077c4cabb4f3c0298329c9d2dd1324d5604cb`. A different revision may require
 manual conflict resolution. Run this block from the root of the cloned
 `mage-vl-gguf` repository; it creates `llama.cpp/` beneath it.
+
+Use a separate converter venv. Its pinned requirements install CPU PyTorch and
+must not replace the ROCm/CUDA environment used for inference.
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp
@@ -208,6 +217,17 @@ for BF16. Multimodal quality tests dequantized the GGUF tensors into the
 official Transformers model and ran in BF16 on ROCm; they were not executed by
 a native llama.cpp Mage-ViT graph. The Hugging Face model card contains the
 protocol summary and checksums.
+
+## Clean-room sanity result
+
+The published files were retested from an empty directory on 2026-08-11. Both
+Docker/Vulkan backbone variants passed 10/10 deterministic text checks. The
+official Transformers runtime then loaded GGUF tensors and passed 10 images plus
+10 H.264 videos for each configuration: BF16, Q8+vision Q8, Q4+vision Q8 and
+Q8+vision F16 (80/80 semantic checks). The patched R9700 loader reduced a single
+fresh image run from a projected 9–10 minute `device_map=auto` load to 8.5 s
+end-to-end; subsequent image generation took about 0.27 s and tc32 video about
+1.73 s. These are sanity fixtures, not substitutes for MMBench or Video-MME.
 
 ## License and upstream projects
 
