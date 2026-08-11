@@ -1,0 +1,118 @@
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index 3b8bebd..528aaac 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -88,6 +88,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "Gemma4ForConditionalGeneration": "gemma",
+     "Gemma4ForCausalLM": "gemma",
+     "Gemma4UnifiedForConditionalGeneration": "gemma",
++    "MageVLForConditionalGeneration": "mage",
+     "Gemma4UnifiedAssistantForCausalLM": "gemma",
+     "GemmaForCausalLM": "gemma",
+     "Glm4ForCausalLM": "glm",
+@@ -263,6 +264,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
+ 
+ 
+ MMPROJ_MODEL_MAP: dict[str, str] = {
++    "MageVLForConditionalGeneration": "mage",
+     "AudioFlamingo3ForConditionalGeneration": "ultravox",
+     "CogVLMForCausalLM": "cogvlm",
+     "DeepseekOCR2ForCausalLM": "deepseek",
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index e674028..eed2aef 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -5117,6 +5117,7 @@ class GGUFValueType(IntEnum):
+ 
+ 
+ class VisionProjectorType:
++    MAGEVL = "magevl"
+     GEMMA3 = "gemma3"
+     GEMMA3NV = "gemma3nv"
+     GEMMA3NA = "gemma3na"
+diff --git a/conversion/mage.py b/conversion/mage.py
+new file mode 100644
+index 0000000..497542a
+--- /dev/null
++++ b/conversion/mage.py
+@@ -0,0 +1,80 @@
++from __future__ import annotations
++
++import re
++
++from typing import Callable, Iterable, TYPE_CHECKING
++
++if TYPE_CHECKING:
++    from torch import Tensor
++
++from .base import MmprojModel, ModelBase, gguf
++from .qwen import Qwen3Model
++
++
++@ModelBase.register("MageVLForConditionalGeneration")
++class MageVLTextModel(Qwen3Model):
++    model_arch = gguf.MODEL_ARCH.QWEN3
++
++    @classmethod
++    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
++        name, gen = item
++
++        if name.startswith("model.visual."):
++            return None
++
++        if name.startswith("model.language_model."):
++            name = name.replace("model.language_model.", "model.", 1)
++
++        return super().filter_tensors((name, gen))
++
++
++@ModelBase.register("MageVLForConditionalGeneration")
++class MageVLVisionModel(MmprojModel):
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.MAGEVL)
++        self.gguf_writer.add_vision_use_gelu(True)
++        self.gguf_writer.add_vision_spatial_merge_size(int(self.hparams_vision["spatial_merge_size"]))
++        self.gguf_writer.add_vision_attention_layernorm_eps(float(self.hparams_vision["layer_norm_eps"]))
++
++    @classmethod
++    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
++        name, gen = item
++        if not name.startswith("model.visual."):
++            return None
++        return super().filter_tensors((name.replace("model.visual.", "visual.", 1), gen))
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        suffix = name.rsplit(".", 1)[-1]
++        static_names = {
++            "visual.embeddings.patch_embedding.weight": "v.patch_embd.weight",
++            "visual.layernorm_pre.weight": "v.pre_ln.weight",
++            "visual.layernorm_pre.bias": "v.pre_ln.bias",
++            "visual.merger.ln_q.weight": "v.post_ln.weight",
++            "visual.merger.ln_q.bias": "v.post_ln.bias",
++            "visual.merger.mlp.0.weight": "mm.0.weight",
++            "visual.merger.mlp.0.bias": "mm.0.bias",
++            "visual.merger.mlp.2.weight": "mm.2.weight",
++            "visual.merger.mlp.2.bias": "mm.2.bias",
++        }
++        if name in static_names:
++            yield (static_names[name], data_torch)
++            return
++
++        match = re.fullmatch(r"visual\.encoder\.layers\.(\d+)\.(.+)\.(weight|bias)", name)
++        if match is None:
++            raise ValueError(f"Unexpected Mage-ViT tensor: {name}")
++
++        layer = int(match.group(1))
++        component = match.group(2)
++        component_names = {
++            "layer_norm1": "ln1",
++            "layer_norm2": "ln2",
++            "self_attn.qkv": "attn_qkv",
++            "self_attn.proj": "attn_out",
++            "mlp.fc1": "ffn_up",
++            "mlp.fc2": "ffn_down",
++        }
++        if component not in component_names:
++            raise ValueError(f"Unexpected Mage-ViT component: {component}")
++        yield (f"v.blk.{layer}.{component_names[component]}.{suffix}", data_torch)

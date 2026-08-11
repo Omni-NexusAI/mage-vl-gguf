@@ -1,0 +1,9 @@
+accelerate>=1.0
+codec-video-prep>=0.2.5
+huggingface-hub>=0.20
+numpy>=1.26,<2
+opencv-python>=4.8
+pillow>=10
+safetensors>=0.4
+transformers>=5.7
+

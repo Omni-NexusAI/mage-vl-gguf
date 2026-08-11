@@ -1,0 +1,76 @@
+--- a/modeling_mage_vl.py
++++ b/modeling_mage_vl.py
+@@ -5,6 +5,7 @@
+ 
+ import torch
+ import torch.nn as nn
++import torch.nn.functional as F
+ from torch.nn import LayerNorm
+ 
+ from transformers import AutoModel
+@@ -245,10 +246,15 @@
+ 
+     def forward(self, hidden_states: torch.FloatTensor) -> torch.Tensor:
+         target_dtype = self.patch_embedding.weight.dtype
+-        hidden_states = hidden_states.view(-1, self.in_channels, self.patch_size, self.patch_size)
+-        hidden_states = self.patch_embedding(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
+-
+-        return hidden_states
++        # The processor has already extracted non-overlapping 16x16 patches.
++        # Running Conv2d on [num_patches, C, 16, 16] makes MIOpen launch an
++        # im2col operation for every patch.  A full-kernel, stride-equals-kernel
++        # convolution on a single patch is exactly a linear projection.  Keep
++        # the Conv2d parameter (and therefore checkpoint compatibility), but
++        # execute the equivalent GEMM directly.
++        patches = hidden_states.reshape(-1, self.in_channels * self.patch_size * self.patch_size)
++        weight = self.patch_embedding.weight.reshape(self.embed_dim, -1)
++        return F.linear(patches.to(dtype=target_dtype), weight, self.patch_embedding.bias)
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -722,10 +728,20 @@
+         total_patches: int,
+         fixed_t: Optional[int] = 4,
+         device: Optional[torch.device] = None,
+-    ) -> tuple[torch.Tensor, int]:
++    ) -> tuple[Optional[torch.Tensor], Optional[int]]:
+         if grid_thw is None or grid_thw.numel() == 0:
+-            # Fallback for no grid_thw: treat as single sequence
+-            return torch.tensor([0, total_patches], dtype=torch.int32, device=device), total_patches
++            # One dense sequence needs neither packing metadata nor split/cat.
++            return None, None
++
++        # Fast path for the overwhelmingly common live-camera case: one image
++        # (or one temporal window).  Passing cu_seqlens to SDPA makes the
++        # non-varlen backend split and concatenate Q/K/V in every layer, even
++        # though there is only a single sequence.
++        if grid_thw.shape[0] == 1 and (fixed_t is None or int(grid_thw[0, 0].item()) <= fixed_t):
++            expected = int(grid_thw[0].prod().item())
++            if expected != total_patches:
++                raise ValueError(f"grid_thw describes {expected} patches, received {total_patches}")
++            return None, None
+ 
+         if device is None:
+             device = grid_thw.device
+@@ -905,17 +921,15 @@
+             attention_mask=None,
+             rotary_pos_emb=freqs_visible,
+             output_attentions=output_attentions,
+-            output_hidden_states=True,  # Always get hidden states to use -2 layer
++            output_hidden_states=output_hidden_states,
+             return_dict=True,
+             cu_seqlens=cu_seqlens,
+             max_seqlen=max_seqlen,
+         )
+ 
+-        # Use second-to-last layer output for better feature representation
+-        if encoder_outputs.hidden_states is not None and len(encoder_outputs.hidden_states) >= 2 and not skip_merger:
+-            sequence_output = encoder_outputs.hidden_states[-1]
+-        else:
+-            sequence_output = encoder_outputs[0]
++        # The checkpoint uses the final encoder output.  Avoid retaining all 25
++        # activation tensors during inference merely to retrieve that same value.
++        sequence_output = encoder_outputs.last_hidden_state
+ 
+         # Post-Norm
+         if self.layernorm_post is not None:
