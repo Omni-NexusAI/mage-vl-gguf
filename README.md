@@ -1,6 +1,6 @@
 # Mage-VL GGUF conversion and local inference
 
-Reproducible conversion files and local-inference instructions for
+Repeatable conversion files and local-inference instructions for
 [`microsoft/Mage-VL`](https://huggingface.co/microsoft/Mage-VL). The released
 GGUF weights were validated against the original BF16 checkpoint on image,
 video and language benchmarks.
@@ -39,21 +39,39 @@ model repository.
 
 ## Docker: llama.cpp server
 
-The included images compile the pinned llama.cpp revision and all native
-runtime dependencies. Put a backbone GGUF in `models/`, then start the Vulkan
-server:
+The included images compile a pinned llama.cpp revision and all native runtime
+dependencies. They run the Qwen3 backbone only. The conversion patch is not
+part of the runtime image and does not add a Mage-ViT runtime.
+
+Requirements: Linux, Git, Python 3 with `venv` and `pip`, Docker Engine, and
+Docker Compose 2.30 or newer. First download one working language-backbone
+file. While the repositories are private, your Hugging Face account must be
+granted access:
 
 ```bash
+python3 -m venv .hf-venv
+.hf-venv/bin/pip install "huggingface_hub>=0.34"
+.hf-venv/bin/hf auth login
+.hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
+  mage-vl-backbone-Q8_0.gguf --local-dir models
+
 cp .env.example .env
-docker compose --profile vulkan build vulkan
-docker compose --profile vulkan up -d vulkan
-curl http://localhost:8080/health
+# Match the supplementary group to the selected render node on this host.
+sed -i "s/^RENDER_GID=.*/RENDER_GID=$(stat -c '%g' /dev/dri/renderD128)/" .env
+docker compose --profile vulkan up -d --build --wait vulkan
+curl --fail http://localhost:8080/health
 ```
+
+The API binds to `127.0.0.1` by default because llama-server has no
+authentication in this configuration. To expose it deliberately, set
+`HOST_BIND` in `.env` and protect it with a firewall or authenticated reverse
+proxy. Never forward the raw port directly to the Internet.
 
 The default configuration exposes only `/dev/dri/renderD128` to the container,
 so another Vulkan GPU is not visible. Verify that node against its PCI address
-before first use. An NVIDIA image is available with `--profile cuda`; it needs
-the NVIDIA Container Toolkit on the host. See [docker/README.md](docker/README.md).
+before first use. If you change `VULKAN_DEVICE`, derive `RENDER_GID` from that
+same node. An NVIDIA image is available with `--profile cuda`; it needs the
+NVIDIA Container Toolkit. See [docker/README.md](docker/README.md).
 
 This server currently exposes the language backbone. It does not make the Mage
 vision projector executable in llama.cpp; use the Transformers path below for
@@ -61,14 +79,17 @@ images and videos.
 
 ## Full image/video inference: ROCm
 
-Requirements: Python 3.12, PyTorch 2.9 or newer built for the installed ROCm,
-and an AMD GPU supported by ROCm.
+Tested with Python 3.12 and PyTorch 2.9.1 built for ROCm 7.2. Install the PyTorch
+build recommended by the [official PyTorch selector](https://pytorch.org/get-started/locally/)
+for your ROCm/driver combination before the remaining dependencies, and verify
+that the selected GPU is visible:
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-# Install the correct PyTorch ROCm wheel for your system first.
+# Run the selector's ROCm pip command here before continuing.
 pip install -r requirements.txt
+python -c 'import torch; print(torch.__version__, torch.cuda.get_device_name(0))'
 hf download microsoft/Mage-VL --local-dir models/Mage-VL
 ```
 
@@ -127,14 +148,17 @@ python models/Mage-VL/inference.py --mode offline --model models/Mage-VL \
 ```
 
 For supported NVIDIA cards, BF16 plus SDPA/Flash Attention is recommended.
-Select a card with `CUDA_VISIBLE_DEVICES=0`. The AMD-specific patch is optional
-on CUDA; benchmark both patched and original patch embedding before using it.
+Select a card for Transformers with `CUDA_VISIBLE_DEVICES=0`. For the Docker
+service, set `NVIDIA_VISIBLE_DEVICES` in `.env` to an index or GPU UUID. The
+AMD-specific patch is optional on CUDA; benchmark both implementations before
+using it.
 
 ## Convert to GGUF
 
 The patch targets llama.cpp commit
 `a52077c4cabb4f3c0298329c9d2dd1324d5604cb`. A different revision may require
-manual conflict resolution.
+manual conflict resolution. Run this block from the root of the cloned
+`mage-vl-gguf` repository; it creates `llama.cpp/` beneath it.
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp
@@ -143,12 +167,14 @@ git checkout a52077c4cabb4f3c0298329c9d2dd1324d5604cb
 git apply ../patches/llama.cpp-mage-conversion.patch
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements/requirements-convert_hf_to_gguf.txt
 
 python convert_hf_to_gguf.py ../models/Mage-VL \
   --outfile ../mage-vl-backbone-BF16.gguf --outtype bf16
 python convert_hf_to_gguf.py ../models/Mage-VL \
   --mmproj --outfile ../mage-vit-mmproj-F16.gguf --outtype f16
+python convert_hf_to_gguf.py ../models/Mage-VL \
+  --mmproj --outfile ../mage-vit-mmproj-Q8_0.gguf --outtype q8_0
 ```
 
 Build llama.cpp and quantize the language backbone:
@@ -178,8 +204,10 @@ Mage-ViT. Quality validation used the complete MMBench EN dev set (4,329
 records), Video-MME tc32 without subtitles (2,700 questions), WikiText-2 and a
 nine-image numerical vision comparison. Q8 + vision Q8 scored 84.36% MMBench
 CircularEval and 63.33% Video-MME, versus 84.19% measured and 64.00% published
-for BF16. The full protocol and tables are included in the Hugging Face model
-card.
+for BF16. Multimodal quality tests dequantized the GGUF tensors into the
+official Transformers model and ran in BF16 on ROCm; they were not executed by
+a native llama.cpp Mage-ViT graph. The Hugging Face model card contains the
+protocol summary and checksums.
 
 ## License and upstream projects
 

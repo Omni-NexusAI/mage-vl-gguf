@@ -9,10 +9,12 @@ services:
     image: mage-vl-llama-vulkan:local
     devices:
       - ${VULKAN_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128
+    group_add:
+      - ${RENDER_GID:-992}
     volumes:
       - ${MODEL_DIR:-./models}:/models:ro
     ports:
-      - "8080:8080"
+      - ${HOST_BIND:-127.0.0.1}:${HOST_PORT:-8080}:8080
     command:
       - --model
       - /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
@@ -27,6 +29,12 @@ services:
       - --flash-attn
       - on
     restart: unless-stopped
+    healthcheck:
+      test: [CMD, curl, --fail, http://localhost:8080/health]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
 
   cuda:
     profiles: [cuda]
@@ -35,10 +43,12 @@ services:
       dockerfile: docker/Dockerfile.cuda
     image: mage-vl-llama-cuda:local
     gpus: all
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
     volumes:
       - ${MODEL_DIR:-./models}:/models:ro
     ports:
-      - "8080:8080"
+      - ${HOST_BIND:-127.0.0.1}:${HOST_PORT:-8080}:8080
     command:
       - --model
       - /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
@@ -53,3 +63,9 @@ services:
       - --flash-attn
       - on
     restart: unless-stopped
+    healthcheck:
+      test: [CMD, curl, --fail, http://localhost:8080/health]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 10s

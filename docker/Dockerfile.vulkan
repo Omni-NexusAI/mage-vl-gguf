@@ -11,8 +11,6 @@ WORKDIR /src
 RUN git clone --filter=blob:none https://github.com/ggml-org/llama.cpp.git \
     && cd llama.cpp \
     && git checkout "${LLAMA_CPP_COMMIT}"
-COPY patches/llama.cpp-mage-conversion.patch /tmp/mage.patch
-RUN cd llama.cpp && git apply /tmp/mage.patch
 RUN cmake -S llama.cpp -B llama.cpp/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF \
         -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON \
@@ -21,7 +19,7 @@ RUN cmake -S llama.cpp -B llama.cpp/build -G Ninja \
 FROM ubuntu:${UBUNTU_VERSION}
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libgomp1 libstdc++6 libvulkan1 mesa-vulkan-drivers \
+        ca-certificates curl libgomp1 libstdc++6 libvulkan1 mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 llama
 COPY --from=build /src/llama.cpp/build/bin/ /opt/llama/bin/

@@ -1,6 +1,5 @@
 models/
 *.gguf
-models/
 .env
 .venv/
 build/

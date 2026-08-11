@@ -1,45 +1,73 @@
 # Docker runtime
 
-The images build the pinned, patched llama.cpp revision and expose its
-OpenAI-compatible server. They currently run the Qwen3 language backbone GGUF;
-native Mage-ViT execution is not yet implemented in llama.cpp.
+The images build a pinned llama.cpp revision and expose its OpenAI-compatible
+server. They run the Qwen3 language backbone GGUF only. The conversion patch is
+not needed by this runtime, and native Mage-ViT execution is not yet implemented
+in llama.cpp.
+
+## Requirements and model download
+
+- Linux, Git, and Python 3 with `venv` and `pip`
+- Docker Engine with Docker Compose 2.30 or newer
+- AMD: host `amdgpu` driver and a Vulkan-capable `/dev/dri/renderD*` node
+- NVIDIA: current driver and NVIDIA Container Toolkit
+
+Download a backbone before starting a service. Private repositories require
+access to be granted to your Hugging Face account:
+
+```bash
+python3 -m venv .hf-venv
+.hf-venv/bin/pip install "huggingface_hub>=0.34"
+.hf-venv/bin/hf auth login
+.hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
+  mage-vl-backbone-Q8_0.gguf --local-dir models
+cp .env.example .env
+```
 
 ## AMD / Vulkan
 
-Copy a GGUF to `models/`, then:
+Confirm which host render node belongs to the intended GPU:
 
 ```bash
-cp .env.example .env
-docker compose --profile vulkan build vulkan
-docker compose --profile vulkan up -d vulkan
-curl http://localhost:8080/health
+ls -l /dev/dri/by-path/*-render
+stat -c '%g %n' /dev/dri/renderD128
 ```
 
 `VULKAN_DEVICE` defaults to `/dev/dri/renderD128`. This intentionally passes
 only one render node into the container, preventing it from taking another GPU.
-Confirm the correct node with:
+Set `VULKAN_DEVICE` in `.env` to that node. Set `RENDER_GID` to the numeric group
+printed by `stat`; this gives the non-root container permission to open it:
 
 ```bash
-ls -l /dev/dri/by-path/*-render
+sed -i "s/^RENDER_GID=.*/RENDER_GID=$(stat -c '%g' /dev/dri/renderD128)/" .env
+docker compose --profile vulkan up -d --build --wait vulkan
+curl --fail http://localhost:8080/health
 ```
 
-Change `VULKAN_DEVICE` in `.env` only after matching the PCI address. The
-container uses Mesa RADV and needs the host kernel's amdgpu driver.
+If you select a node other than `renderD128`, change both the `VULKAN_DEVICE`
+value and the path used by `stat`. Only that one host node is passed into the
+container. On failure, run `docker compose --profile vulkan logs vulkan`.
 
 ## NVIDIA / CUDA
 
 Install the NVIDIA Container Toolkit on the host, then:
 
 ```bash
-cp .env.example .env
-docker compose --profile cuda build cuda
-docker compose --profile cuda up -d cuda
-curl http://localhost:8080/health
+docker compose --profile cuda up -d --build --wait cuda
+curl --fail http://localhost:8080/health
 ```
 
-Set `GGUF_FILE` and `MODEL_DIR` in `.env`. To choose one NVIDIA GPU, set
-`CUDA_VISIBLE_DEVICES` for the Compose invocation or add the corresponding
-device ID to the service configuration.
+Set `GGUF_FILE` and `MODEL_DIR` in `.env`. To expose one NVIDIA GPU, set
+`NVIDIA_VISIBLE_DEVICES` there to its index or stable GPU UUID; the default
+`all` exposes every NVIDIA GPU. On failure, run
+`docker compose --profile cuda logs cuda`.
+
+## Network exposure
+
+The API binds to `127.0.0.1:8080` by default. This llama-server configuration
+has no authentication. Change `HOST_BIND` in `.env` only when LAN access is
+required, and put a firewall or authenticated reverse proxy in front of it.
+Do not expose the raw port to the Internet.
 
 ## Test a completion
 
