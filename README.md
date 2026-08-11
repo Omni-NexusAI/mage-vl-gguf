@@ -5,6 +5,12 @@ Reproducible conversion files and local-inference instructions for
 GGUF weights were validated against the original BF16 checkpoint on image,
 video and language benchmarks.
 
+**Model weights:** [JohnTdi/Mage-VL-GGUF on Hugging Face](https://huggingface.co/JohnTdi/Mage-VL-GGUF)
+
+This GitHub repository contains the Docker runtime, patches and launch
+instructions. The Hugging Face repository contains the Q4/Q8 backbone and
+F16/Q8 vision GGUF artifacts.
+
 ## Status
 
 | Component | Status |
