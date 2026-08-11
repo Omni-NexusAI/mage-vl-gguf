@@ -23,11 +23,21 @@ FROM ubuntu:${UBUNTU_VERSION}
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl ffmpeg libgomp1 libstdc++6 libvulkan1 mesa-vulkan-drivers \
+        python3 python3-pip python3-venv \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 llama
+    && useradd --create-home --uid 10001 llama \
+    && mkdir -p /opt/mage /cache \
+    && chown -R llama:llama /opt/mage /cache
 COPY --from=build /src/llama.cpp/build/bin/ /opt/llama/bin/
+COPY gateway/requirements.txt /opt/mage/requirements.txt
+RUN python3 -m pip install --break-system-packages --no-cache-dir -r /opt/mage/requirements.txt
+COPY gateway/mage_gateway.py tools/pack_mage_codec.py /opt/mage/
+COPY docker/entrypoint.sh /opt/mage/entrypoint.sh
+RUN chmod 0755 /opt/mage/entrypoint.sh
 ENV PATH=/opt/llama/bin:${PATH} \
-    LD_LIBRARY_PATH=/opt/llama/bin
+    LD_LIBRARY_PATH=/opt/llama/bin \
+    MAGE_LLAMA_SERVER=/opt/llama/bin/llama-server \
+    MAGE_PACKER=/opt/mage/pack_mage_codec.py
 USER llama
 EXPOSE 8080
-ENTRYPOINT ["llama-server"]
+ENTRYPOINT ["/opt/mage/entrypoint.sh"]

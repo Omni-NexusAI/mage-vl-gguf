@@ -61,18 +61,31 @@ python3 -m venv .hf-venv
   mage-vl-backbone-Q8_0.gguf mage-vit-mmproj-Q8_0.gguf --local-dir models
 
 cp .env.example .env
-# Match the supplementary group to the selected render node on this host.
+# RADV needs both DRM nodes from the same GPU. Keep their host names unchanged.
 sed -i "s/^RENDER_GID=.*/RENDER_GID=$(stat -c '%g' /dev/dri/renderD128)/" .env
+sed -i "s/^VIDEO_GID=.*/VIDEO_GID=$(stat -c '%g' /dev/dri/card0)/" .env
 docker compose --profile vulkan up -d --build --wait vulkan
 curl --fail http://localhost:8080/health
 ```
 
 The first build compiles our patched llama.cpp and may take several minutes.
-When `/health` succeeds, test real vision inference—not only text:
+When `/health` succeeds, upload a JPEG/PNG image:
 
 ```bash
-python3 examples/image_request.py ./your-image.jpg \
-  "Is there a person in this image? Answer yes or no."
+curl --fail http://localhost:8080/v1/image/analyze \
+  -F image=@./your-image.jpg \
+  -F 'prompt=Is there a person in this image? Answer yes or no.' \
+  -F max_tokens=32
+```
+
+Or upload an ordinary H.264/HEVC MP4. The container performs codec-aware
+preprocessing, packs MAGECV1, and runs native GGUF inference automatically:
+
+```bash
+curl --fail http://localhost:8080/v1/video/analyze \
+  -F video=@./your-video.mp4 \
+  -F 'prompt=Describe the important events in temporal order.' \
+  -F max_tokens=256
 ```
 
 Stop the service with `docker compose --profile vulkan down`. Subsequent starts
@@ -110,36 +123,51 @@ authentication in this configuration. To expose it deliberately, set
 `HOST_BIND` in `.env` and protect it with a firewall or authenticated reverse
 proxy. Never forward the raw port directly to the Internet.
 
-The default configuration exposes only `/dev/dri/renderD128` to the container,
-so another Vulkan GPU is not visible. Verify that node against its PCI address
-before first use. If you change `VULKAN_DEVICE`, derive `RENDER_GID` from that
-same node. An NVIDIA image is available with `--profile cuda`; it needs the
-NVIDIA Container Toolkit. See [docker/README.md](docker/README.md).
+The default configuration exposes only the matching
+`/dev/dri/renderD128` + `/dev/dri/card0` pair to the container, so another
+Vulkan GPU is not visible. Verify both against `/dev/dri/by-path` before first
+use. If you change them, also derive `RENDER_GID` and `VIDEO_GID` from the same
+nodes. Do not remap them to different names inside the container: RADV follows
+their sysfs relationship and can fail authentication when names are rewritten.
+An NVIDIA image is available with `--profile cuda`; it needs the NVIDIA
+Container Toolkit. See [docker/README.md](docker/README.md).
 
-The OpenAI-compatible endpoint is `/v1/chat/completions` and accepts images as
-HTTP URLs or base64 `data:` URLs in `image_url`. For application integration,
-keep the server loaded and send successive camera frames to this endpoint.
+The public gateway intentionally exposes only `/health`, `/v1/image/analyze`
+and `/v1/video/analyze`; the internal llama-server listens only inside the
+container. Preprocessed videos are cached by content hash and preprocessing
+settings, so a repeated upload skips codec preprocessing.
 
-### Native MP4 test
+### Defaults for a 16 GiB GPU
 
-The image contains `llama-mtmd-cli`, `ffmpeg`, and `ffprobe`. Stop the server to
-free its VRAM, then run a video directly with the same compiled runtime:
+The shipped profile uses one request slot and `ctx=32768`. On a Radeon AI PRO
+R9700 with Vulkan, a 15.5 s 720p H.264 test used the following steady VRAM:
 
-```bash
-docker compose --profile vulkan stop vulkan
-docker run --rm \
-  --device /dev/dri/renderD128:/dev/dri/renderD128 \
-  --group-add "$(stat -c '%g' /dev/dri/renderD128)" \
-  -v "$PWD/models:/models:ro" -v "$PWD:/work:ro" \
-  --entrypoint llama-mtmd-cli mage-vl-llama-vulkan:local \
-  -m /models/mage-vl-backbone-Q8_0.gguf \
-  --mmproj /models/mage-vit-mmproj-Q8_0.gguf \
-  --image /work/your-video.mp4 \
-  -p "Describe the important events in temporal order." -c 8192 -n 256
-```
+| Backbone + vision | VRAM | Video prefill | Decode |
+|---|---:|---:|---:|
+| Q8 + Q8 | 10.41 GiB | 1,099 tok/s | 87.6 tok/s |
+| Q8 + F16 | 10.70 GiB | 1,085 tok/s | 88.2 tok/s |
+| Q4 + Q8 | 8.75 GiB | 1,043 tok/s | 128.4 tok/s |
+| Q4 + F16 | 9.04 GiB | 1,057 tok/s | 130.2 tok/s |
 
-Restart the API afterward with
-`docker compose --profile vulkan up -d --wait vulkan`.
+These are end-to-end server stage counters after codec preprocessing; prefill
+includes the native mixed text/vision decoder batch. Exact values depend on
+driver, prompt, canvas count and power state.
+
+Safety/resource defaults live in `.env`: 32,768 context tokens, one concurrent
+preprocessor, 2 GiB upload, 60-minute duration, 3840x2160 source video, 256
+sampled frames, 150,000 pixels per video canvas, 256 generated tokens, and a
+15-minute preprocessing timeout. JPEG/PNG images are automatically reduced to
+at most 1,048,576 pixels to keep image and video workloads within the 16 GiB
+profile. The content-addressed preprocessing cache is capped at 50 GiB and
+evicts least-recently-used entries. Change the corresponding `MAGE_*` values in `.env`, then recreate the
+service with `docker compose --profile vulkan up -d --force-recreate vulkan`.
+
+Video duration is not mapped one-to-one to context: the default samples at most
+256 frames and readiness grouping produced 24--52 canvases (about 4,800--10,400
+visual tokens) across tested 15--85 second clips. More sampled frames or larger
+canvases increase preprocessing time, context use and memory. If a request
+cannot fit, lower `MAGE_SAMPLED_FRAMES` or `MAGE_MAX_PIXELS`; increase
+`LLAMA_ARG_CTX_SIZE` only when sufficient VRAM remains.
 
 ## Reference BF16 image/video inference: ROCm
 

@@ -27,27 +27,29 @@ cp .env.example .env
 
 ## AMD / Vulkan
 
-Confirm which host render node belongs to the intended GPU:
+Confirm which render and primary node belong to the intended GPU:
 
 ```bash
 ls -l /dev/dri/by-path/*-render
-stat -c '%g %n' /dev/dri/renderD128
+stat -c '%g %n' /dev/dri/renderD128 /dev/dri/card0
 ```
 
-`VULKAN_DEVICE` defaults to `/dev/dri/renderD128`. This intentionally passes
-only one render node into the container, preventing it from taking another GPU.
-Set `VULKAN_DEVICE` in `.env` to that node. Set `RENDER_GID` to the numeric group
-printed by `stat`; this gives the non-root container permission to open it:
+`VULKAN_DEVICE` and `VULKAN_CARD_DEVICE` default to `/dev/dri/renderD128` and
+`/dev/dri/card0`. RADV needs both nodes from the same GPU; only that pair is
+passed, preventing access to another GPU. Keep the original host names rather
+than mapping them to different container paths. Set both numeric groups:
 
 ```bash
 sed -i "s/^RENDER_GID=.*/RENDER_GID=$(stat -c '%g' /dev/dri/renderD128)/" .env
+sed -i "s/^VIDEO_GID=.*/VIDEO_GID=$(stat -c '%g' /dev/dri/card0)/" .env
 docker compose --profile vulkan up -d --build --wait vulkan
 curl --fail http://localhost:8080/health
 ```
 
-If you select a node other than `renderD128`, change both the `VULKAN_DEVICE`
-value and the path used by `stat`. Only that one host node is passed into the
-container. On failure, run `docker compose --profile vulkan logs vulkan`.
+If you select another GPU, change both device paths and both GIDs. Confirm the
+pair through `/dev/dri/by-path`; a mismatched pair can produce
+`amdgpu_get_auth failed`. On failure, run
+`docker compose --profile vulkan logs vulkan`.
 
 ## NVIDIA / CUDA
 
@@ -75,22 +77,25 @@ has no authentication. Change `HOST_BIND` in `.env` only when LAN access is
 required, and put a firewall or authenticated reverse proxy in front of it.
 Do not expose the raw port to the Internet.
 
-## Test a text completion
+## Analyze an image
 
 ```bash
-curl http://localhost:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"mage-vl","messages":[{"role":"user","content":"Say hello."}],"max_tokens":32}'
+curl --fail http://localhost:8080/v1/image/analyze \
+  -F image=@./image.jpg -F 'prompt=Describe this image.' -F max_tokens=64
 ```
 
-## Test an image
+JPEG and PNG are accepted. Images above the configured pixel budget are
+resized automatically.
 
-From the repository root:
+## Analyze an MP4
 
 ```bash
-python3 examples/image_request.py ./your-image.jpg "Describe this image."
+curl --fail http://localhost:8080/v1/video/analyze \
+  -F video=@./video.mp4 \
+  -F 'prompt=Describe the important events in temporal order.' \
+  -F max_tokens=256
 ```
 
-This sends an OpenAI-compatible `image_url` data URI to the already loaded
-server. A successful text-only completion does not verify Mage-ViT, so use this
-image check after every new installation.
+The gateway accepts H.264 and HEVC, runs `codec-video-prep`, packs MAGECV1,
+caches the result, and calls the native patched llama.cpp runtime. No separate
+preprocessing command or Transformers process is required.

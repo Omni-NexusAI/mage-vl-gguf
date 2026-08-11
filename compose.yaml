@@ -8,28 +8,35 @@ services:
       dockerfile: docker/Dockerfile.vulkan
     image: mage-vl-llama-vulkan:local
     devices:
-      - ${VULKAN_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128
+      # Keep the host DRM names unchanged: RADV follows sysfs links between the
+      # render and primary nodes, and remapping names can make authentication fail.
+      - ${VULKAN_DEVICE:-/dev/dri/renderD128}
+      - ${VULKAN_CARD_DEVICE:-/dev/dri/card0}
     group_add:
       - ${RENDER_GID:-992}
+      - ${VIDEO_GID:-44}
     volumes:
       - ${MODEL_DIR:-./models}:/models:ro
+      - ${CACHE_DIR:-./cache}:/cache
     ports:
       - ${HOST_BIND:-127.0.0.1}:${HOST_PORT:-8080}:8080
-    command:
-      - --model
-      - /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
-      - --mmproj
-      - /models/${MMPROJ_FILE:-mage-vit-mmproj-Q8_0.gguf}
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8080"
-      - --n-gpu-layers
-      - "99"
-      - --ctx-size
-      - ${LLAMA_ARG_CTX_SIZE:-8192}
-      - --flash-attn
-      - on
+    environment:
+      MAGE_MODEL: /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
+      MAGE_MMPROJ: /models/${MMPROJ_FILE:-mage-vit-mmproj-Q8_0.gguf}
+      MAGE_CTX_SIZE: ${LLAMA_ARG_CTX_SIZE:-32768}
+      MAGE_MAX_UPLOAD_MB: ${MAGE_MAX_UPLOAD_MB:-2048}
+      MAGE_MAX_IMAGE_UPLOAD_MB: ${MAGE_MAX_IMAGE_UPLOAD_MB:-32}
+      MAGE_IMAGE_MAX_PIXELS: ${MAGE_IMAGE_MAX_PIXELS:-1048576}
+      MAGE_MAX_DURATION_SECONDS: ${MAGE_MAX_DURATION_SECONDS:-3600}
+      MAGE_MAX_WIDTH: ${MAGE_MAX_WIDTH:-3840}
+      MAGE_MAX_HEIGHT: ${MAGE_MAX_HEIGHT:-2160}
+      MAGE_PREPROCESS_TIMEOUT: ${MAGE_PREPROCESS_TIMEOUT:-900}
+      MAGE_MAX_PIXELS: ${MAGE_MAX_PIXELS:-150000}
+      MAGE_SAMPLED_FRAMES: ${MAGE_SAMPLED_FRAMES:-256}
+      MAGE_PREPROCESS_THREADS: ${MAGE_PREPROCESS_THREADS:-0}
+      MAGE_MAX_NEW_TOKENS: ${MAGE_MAX_NEW_TOKENS:-256}
+      MAGE_PREPROCESS_CONCURRENCY: ${MAGE_PREPROCESS_CONCURRENCY:-1}
+      MAGE_CACHE_MAX_GB: ${MAGE_CACHE_MAX_GB:-50}
     restart: unless-stopped
     healthcheck:
       test: [CMD, curl, --fail, http://localhost:8080/health]
@@ -45,27 +52,29 @@ services:
       dockerfile: docker/Dockerfile.cuda
     image: mage-vl-llama-cuda:local
     gpus: all
-    environment:
-      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
     volumes:
       - ${MODEL_DIR:-./models}:/models:ro
+      - ${CACHE_DIR:-./cache}:/cache
     ports:
       - ${HOST_BIND:-127.0.0.1}:${HOST_PORT:-8080}:8080
-    command:
-      - --model
-      - /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
-      - --mmproj
-      - /models/${MMPROJ_FILE:-mage-vit-mmproj-Q8_0.gguf}
-      - --host
-      - 0.0.0.0
-      - --port
-      - "8080"
-      - --n-gpu-layers
-      - "99"
-      - --ctx-size
-      - ${LLAMA_ARG_CTX_SIZE:-8192}
-      - --flash-attn
-      - on
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      MAGE_MODEL: /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
+      MAGE_MMPROJ: /models/${MMPROJ_FILE:-mage-vit-mmproj-Q8_0.gguf}
+      MAGE_CTX_SIZE: ${LLAMA_ARG_CTX_SIZE:-32768}
+      MAGE_MAX_UPLOAD_MB: ${MAGE_MAX_UPLOAD_MB:-2048}
+      MAGE_MAX_IMAGE_UPLOAD_MB: ${MAGE_MAX_IMAGE_UPLOAD_MB:-32}
+      MAGE_IMAGE_MAX_PIXELS: ${MAGE_IMAGE_MAX_PIXELS:-1048576}
+      MAGE_MAX_DURATION_SECONDS: ${MAGE_MAX_DURATION_SECONDS:-3600}
+      MAGE_MAX_WIDTH: ${MAGE_MAX_WIDTH:-3840}
+      MAGE_MAX_HEIGHT: ${MAGE_MAX_HEIGHT:-2160}
+      MAGE_PREPROCESS_TIMEOUT: ${MAGE_PREPROCESS_TIMEOUT:-900}
+      MAGE_MAX_PIXELS: ${MAGE_MAX_PIXELS:-150000}
+      MAGE_SAMPLED_FRAMES: ${MAGE_SAMPLED_FRAMES:-256}
+      MAGE_PREPROCESS_THREADS: ${MAGE_PREPROCESS_THREADS:-0}
+      MAGE_MAX_NEW_TOKENS: ${MAGE_MAX_NEW_TOKENS:-256}
+      MAGE_PREPROCESS_CONCURRENCY: ${MAGE_PREPROCESS_CONCURRENCY:-1}
+      MAGE_CACHE_MAX_GB: ${MAGE_CACHE_MAX_GB:-50}
     restart: unless-stopped
     healthcheck:
       test: [CMD, curl, --fail, http://localhost:8080/health]
