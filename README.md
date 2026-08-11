@@ -16,13 +16,13 @@ F16/Q8 vision GGUF artifacts.
 | Component | Status |
 |---|---|
 | Mage-VL BF16 with Hugging Face Transformers | Working: images and videos |
-| Qwen3 language backbone GGUF in llama.cpp | Working: Vulkan, CUDA and CPU |
+| Qwen3 language backbone GGUF in patched llama.cpp | Working: Vulkan, CUDA and CPU |
 | Mage-ViT `mmproj` conversion to F16/Q8 | Working and quality-validated |
-| Native Mage-ViT image/video inference in upstream llama.cpp | Not implemented yet |
+| Native Mage-ViT image/video inference | Working in the included llama.cpp patch |
 
-The conversion patch does **not** add the Mage-ViT runtime to llama.cpp. For
-complete image/video inference use Transformers. Do not pass the Mage `mmproj`
-to an unrelated projector implementation.
+The Docker images apply a small native runtime patch to pinned llama.cpp. Both
+the language backbone and Mage-ViT remain in their GGUF storage types during
+inference; no Transformers process or BF16 reconstruction is involved.
 
 ## Released variants
 
@@ -39,9 +39,8 @@ model repository.
 
 ## Docker: llama.cpp server
 
-The included images compile a pinned llama.cpp revision and all native runtime
-dependencies. They run the Qwen3 backbone only. The conversion patch is not
-part of the runtime image and does not add a Mage-ViT runtime.
+The included images compile a pinned llama.cpp revision, apply the Mage-ViT
+runtime patch, and include the image/video dependencies.
 
 Requirements: Linux, Git, Python 3 with `venv` and `pip`, Docker Engine, and
 Docker Compose 2.30 or newer. First download one working language-backbone
@@ -53,7 +52,7 @@ python3 -m venv .hf-venv
 .hf-venv/bin/pip install "huggingface_hub>=0.34"
 .hf-venv/bin/hf auth login
 .hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
-  mage-vl-backbone-Q8_0.gguf --local-dir models
+  mage-vl-backbone-Q8_0.gguf mage-vit-mmproj-Q8_0.gguf --local-dir models
 
 cp .env.example .env
 # Match the supplementary group to the selected render node on this host.
@@ -73,11 +72,11 @@ before first use. If you change `VULKAN_DEVICE`, derive `RENDER_GID` from that
 same node. An NVIDIA image is available with `--profile cuda`; it needs the
 NVIDIA Container Toolkit. See [docker/README.md](docker/README.md).
 
-This server currently exposes the language backbone. It does not make the Mage
-vision projector executable in llama.cpp; use the Transformers path below for
-images and videos.
+The resulting OpenAI-compatible server accepts images through `image_url`.
+For MP4 sanity tests use the included `llama-mtmd-cli`; `ffmpeg`/`ffprobe` are
+already present in the image.
 
-## Full image/video inference: ROCm
+## Reference BF16 image/video inference: ROCm
 
 Tested with Python 3.12 and AMD's PyTorch 2.9.1 build for ROCm 7.2.1. The exact
 clean-room installation used on Ubuntu 24.04 is below. For another ROCm release,
@@ -174,6 +173,7 @@ git clone https://github.com/ggml-org/llama.cpp
 cd llama.cpp
 git checkout a52077c4cabb4f3c0298329c9d2dd1324d5604cb
 git apply ../patches/llama.cpp-mage-conversion.patch
+git apply ../patches/llama.cpp-mage-runtime.patch
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements/requirements-convert_hf_to_gguf.txt
@@ -218,16 +218,15 @@ official Transformers model and ran in BF16 on ROCm; they were not executed by
 a native llama.cpp Mage-ViT graph. The Hugging Face model card contains the
 protocol summary and checksums.
 
-## Clean-room sanity result
+## Native clean-room sanity result
 
-The published files were retested from an empty directory on 2026-08-11. Both
-Docker/Vulkan backbone variants passed 10/10 deterministic text checks. The
-official Transformers runtime then loaded GGUF tensors and passed 10 images plus
-10 H.264 videos for each configuration: BF16, Q8+vision Q8, Q4+vision Q8 and
-Q8+vision F16 (80/80 semantic checks). The patched R9700 loader reduced a single
-fresh image run from a projected 9–10 minute `device_map=auto` load to 8.5 s
-end-to-end; subsequent image generation took about 0.27 s and tc32 video about
-1.73 s. These are sanity fixtures, not substitutes for MMBench or Video-MME.
+On 2026-08-11 the Vulkan image was rebuilt from the repository in a clean
+Docker environment. Native llama.cpp then passed 10 images plus 10 H.264 videos
+for each release combination: Q4+vision Q8, Q8+vision Q8, Q4+vision F16 and
+Q8+vision F16 — 80/80 deterministic semantic checks. No Transformers process,
+ROCm runtime, BF16 reconstruction, or duplicate model allocation was used.
+The reusable harness is `tests/native_sanity.sh`. These small fixtures validate
+the execution path; they do not replace MMBench or Video-MME.
 
 ## License and upstream projects
 

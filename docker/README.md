@@ -1,9 +1,8 @@
 # Docker runtime
 
-The images build a pinned llama.cpp revision and expose its OpenAI-compatible
-server. They run the Qwen3 language backbone GGUF only. The conversion patch is
-not needed by this runtime, and native Mage-ViT execution is not yet implemented
-in llama.cpp.
+The images build a pinned llama.cpp revision, apply the included native
+Mage-ViT patch, and expose an OpenAI-compatible multimodal server. Backbone and
+vision tensors execute directly from GGUF without conversion back to BF16.
 
 ## Requirements and model download
 
@@ -12,7 +11,7 @@ in llama.cpp.
 - AMD: host `amdgpu` driver and a Vulkan-capable `/dev/dri/renderD*` node
 - NVIDIA: current driver and NVIDIA Container Toolkit
 
-Download a backbone before starting a service. Private repositories require
+Download a backbone and matching vision projector before starting a service. Private repositories require
 access to be granted to your Hugging Face account:
 
 ```bash
@@ -20,7 +19,7 @@ python3 -m venv .hf-venv
 .hf-venv/bin/pip install "huggingface_hub>=0.34"
 .hf-venv/bin/hf auth login
 .hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
-  mage-vl-backbone-Q8_0.gguf --local-dir models
+  mage-vl-backbone-Q8_0.gguf mage-vit-mmproj-Q8_0.gguf --local-dir models
 cp .env.example .env
 ```
 
@@ -62,7 +61,7 @@ docker compose --profile cuda up -d --build --wait cuda
 curl --fail http://localhost:8080/health
 ```
 
-Set `GGUF_FILE` and `MODEL_DIR` in `.env`. To expose one NVIDIA GPU, set
+Set `GGUF_FILE`, `MMPROJ_FILE`, and `MODEL_DIR` in `.env`. To expose one NVIDIA GPU, set
 `NVIDIA_VISIBLE_DEVICES` there to its index or stable GPU UUID; the default
 `all` exposes every NVIDIA GPU. On failure, run
 `docker compose --profile cuda logs cuda`.
@@ -74,7 +73,7 @@ has no authentication. Change `HOST_BIND` in `.env` only when LAN access is
 required, and put a firewall or authenticated reverse proxy in front of it.
 Do not expose the raw port to the Internet.
 
-## Test a completion
+## Test a text completion
 
 ```bash
 curl http://localhost:8080/v1/chat/completions \

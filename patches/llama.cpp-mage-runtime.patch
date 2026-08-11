@@ -1,0 +1,374 @@
+diff --git a/tools/mtmd/clip-impl.h b/tools/mtmd/clip-impl.h
+index acfecdde8..56a277376 100644
+--- a/tools/mtmd/clip-impl.h
++++ b/tools/mtmd/clip-impl.h
+@@ -407,6 +407,7 @@ enum projector_type {
+     PROJECTOR_TYPE_GLM_EDGE,
+     PROJECTOR_TYPE_QWEN2VL,
+     PROJECTOR_TYPE_QWEN3VL,
++    PROJECTOR_TYPE_MAGEVL,
+     PROJECTOR_TYPE_STEP3VL,
+     PROJECTOR_TYPE_GEMMA3,
+     PROJECTOR_TYPE_GEMMA3NV,
+@@ -467,6 +468,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
+     { PROJECTOR_TYPE_QWEN2VL,           "qwen2vl_merger"},
+     { PROJECTOR_TYPE_QWEN25VL,          "qwen2.5vl_merger"},
+     { PROJECTOR_TYPE_QWEN3VL,           "qwen3vl_merger"},
++    { PROJECTOR_TYPE_MAGEVL,            "magevl"},
+     { PROJECTOR_TYPE_STEP3VL,           "step3vl"},
+     { PROJECTOR_TYPE_GEMMA3,            "gemma3"},
+     { PROJECTOR_TYPE_GEMMA3NV,          "gemma3nv"},
+diff --git a/tools/mtmd/clip.cpp b/tools/mtmd/clip.cpp
+index 3b6105629..c8ac733c1 100644
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -939,6 +939,7 @@ static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const
+                 builder = std::make_unique<clip_graph_qwen2vl>(ctx, img);
+             } break;
+         case PROJECTOR_TYPE_QWEN3VL:
++        case PROJECTOR_TYPE_MAGEVL:
+             {
+                 builder = std::make_unique<clip_graph_qwen3vl>(ctx, img);
+             } break;
+@@ -1546,6 +1547,7 @@ struct clip_model_loader {
+                 case PROJECTOR_TYPE_QWEN2VL:
+                 case PROJECTOR_TYPE_QWEN25VL:
+                 case PROJECTOR_TYPE_QWEN3VL:
++                case PROJECTOR_TYPE_MAGEVL:
+                     {
+                         hparams.n_merge = 2; // default value for Qwen 2 and 2.5
+                         hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
+@@ -1555,7 +1557,7 @@ struct clip_model_loader {
+                         hparams.set_limit_image_tokens(8, 4096);
+                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
+-                        if (hparams.image_min_pixels < warn_min_pixels) {
++                        if (model.proj_type != PROJECTOR_TYPE_MAGEVL && hparams.image_min_pixels < warn_min_pixels) {
+                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
+                             LOG_WRN("%s: if you encounter problems with accuracy, try adding --image-min-tokens 1024\n", __func__);
+                             LOG_WRN("%s: more info: https://github.com/ggml-org/llama.cpp/issues/16842\n\n", __func__);
+@@ -2291,6 +2293,7 @@ struct clip_model_loader {
+                     model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
+                 } break;
+             case PROJECTOR_TYPE_QWEN3VL:
++            case PROJECTOR_TYPE_MAGEVL:
+                 {
+                     model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
+                     model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
+@@ -3739,6 +3742,7 @@ int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img) {
+         case PROJECTOR_TYPE_QWEN2VL:
+         case PROJECTOR_TYPE_QWEN25VL:
+         case PROJECTOR_TYPE_QWEN3VL:
++        case PROJECTOR_TYPE_MAGEVL:
+         case PROJECTOR_TYPE_EXAONE4_5:
+         case PROJECTOR_TYPE_MIMOVL:
+         case PROJECTOR_TYPE_GLM4V:
+@@ -3764,6 +3768,7 @@ int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img) {
+         case PROJECTOR_TYPE_QWEN2VL:
+         case PROJECTOR_TYPE_QWEN25VL:
+         case PROJECTOR_TYPE_QWEN3VL:
++        case PROJECTOR_TYPE_MAGEVL:
+         case PROJECTOR_TYPE_EXAONE4_5:
+         case PROJECTOR_TYPE_MIMOVL:
+         case PROJECTOR_TYPE_GLM4V:
+@@ -3843,6 +3848,7 @@ int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img) {
+         case PROJECTOR_TYPE_QWEN2VL:
+         case PROJECTOR_TYPE_QWEN25VL:
+         case PROJECTOR_TYPE_QWEN3VL:
++        case PROJECTOR_TYPE_MAGEVL:
+         case PROJECTOR_TYPE_EXAONE4_5:
+         case PROJECTOR_TYPE_MIMOVL:
+         case PROJECTOR_TYPE_MINIMAX_M3:
+@@ -4352,6 +4358,54 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+ 
+                 set_input_i32("positions", positions);
+             } break;
++        case PROJECTOR_TYPE_MAGEVL:
++            {
++                const int merge_ratio = hparams.n_merge;
++                const int pw = image_size_width  / patch_size;
++                const int ph = image_size_height / patch_size;
++                const int total_pos = n_pos * n_batch_cur;
++                std::vector<int> positions(total_pos * 4, 0);
++                int ptr = 0;
++                for (int t = 0; t < n_batch_cur; ++t) {
++                    for (int y = 0; y < ph; y += merge_ratio) {
++                        for (int x = 0; x < pw; x += merge_ratio) {
++                            for (int dy = 0; dy < merge_ratio; dy++) {
++                                for (int dx = 0; dx < merge_ratio; dx++) {
++                                    positions[                  ptr] = t;
++                                    positions[    total_pos + ptr] = y + dy;
++                                    positions[2 * total_pos + ptr] = x + dx;
++                                    ptr++;
++                                }
++                            }
++                        }
++                    }
++                }
++                const int head_dim = hparams.n_embd / hparams.n_head;
++                const int half_dim = head_dim / 2;
++                GGML_ASSERT(head_dim % 2 == 0 && half_dim % 16 == 0);
++                const int unit = half_dim / 16;
++                const int axis_sizes[3] = {4 * unit, 6 * unit, 6 * unit};
++                std::vector<float> rope_cos(static_cast<size_t>(head_dim) * total_pos);
++                std::vector<float> rope_sin(static_cast<size_t>(head_dim) * total_pos);
++                for (int pos = 0; pos < total_pos; ++pos) {
++                    const int coords[3] = {
++                        positions[pos], positions[total_pos + pos], positions[2*total_pos + pos]};
++                    for (int channel = 0; channel < head_dim; ++channel) {
++                        const int k = channel % half_dim;
++                        const int axis = k < axis_sizes[0] ? 0 :
++                            (k < axis_sizes[0] + axis_sizes[1] ? 1 : 2);
++                        const int offset = axis == 0 ? 0 :
++                            (axis == 1 ? axis_sizes[0] : axis_sizes[0] + axis_sizes[1]);
++                        const int j = k - offset;
++                        const int size = axis_sizes[axis];
++                        const float freq = coords[axis] * std::pow(10000.0f, -(float)j / size);
++                        rope_cos[(size_t)pos * head_dim + channel] = std::cos(freq);
++                        rope_sin[(size_t)pos * head_dim + channel] = std::sin(freq);
++                    }
++                }
++                set_input_f32("mage_rope_cos", rope_cos);
++                set_input_f32("mage_rope_sin", rope_sin);
++            } break;
+         case PROJECTOR_TYPE_STEP3VL:
+             {
+                 std::vector<int32_t> pos_data(n_pos);
+@@ -5227,7 +5281,8 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+     if (embeddings != nullptr) {
+         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
+         const int n_tokens_out = embeddings->ne[1];
+-        const int expected_n_tokens_out = clip_n_output_tokens(ctx, &imgs.entries[0]);
++        const int expected_n_tokens_out = clip_n_output_tokens(ctx, &imgs.entries[0])
++            * (ctx->proj_type() == PROJECTOR_TYPE_MAGEVL ? n_batch_cur : 1);
+         if (n_tokens_out != expected_n_tokens_out) {
+             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
+             GGML_ABORT("Invalid number of output tokens");
+@@ -5378,6 +5433,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
+         case PROJECTOR_TYPE_QWEN3VL:
+             // main path + deepstack paths
+             return ctx->model.mm_1_b->ne[0] * (1 + ctx->model.n_deepstack_layers);
++        case PROJECTOR_TYPE_MAGEVL:
++            return ctx->model.mm_1_b->ne[0];
+         case PROJECTOR_TYPE_MIMOVL:
+             return ctx->model.mm_1_w->ne[1];
+         case PROJECTOR_TYPE_STEP3VL:
+@@ -5467,6 +5524,8 @@ int clip_model_n_temporal_merge(const struct clip_ctx * ctx) {
+         case PROJECTOR_TYPE_QWEN25VL:
+         case PROJECTOR_TYPE_QWEN3VL:
+             return 2;
++        case PROJECTOR_TYPE_MAGEVL:
++            return 4;
+         default:
+             return 1;
+     }
+diff --git a/tools/mtmd/models/qwen2vl.cpp b/tools/mtmd/models/qwen2vl.cpp
+index 2220c2692..066211c0e 100644
+--- a/tools/mtmd/models/qwen2vl.cpp
++++ b/tools/mtmd/models/qwen2vl.cpp
+@@ -9,6 +9,11 @@ ggml_tensor * clip_graph_qwen2vl::build_inp_with_temporal_merge() {
+     const size_t nb1 = ggml_row_size(inp_raw->type, img.nx());
+     const size_t nb2 = ggml_row_size(inp_raw->type, img.nx() * img.ny());
+ 
++    if (model.patch_embeddings_1 == nullptr) {
++        return ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw,
++                            patch_size, patch_size, 0, 0, 1, 1);
++    }
++
+     if (n_batch == 1) {
+         // still image input
+         return ggml_add(ctx0,
+diff --git a/tools/mtmd/models/qwen3vl.cpp b/tools/mtmd/models/qwen3vl.cpp
+index 48626b221..624dda7d4 100644
+--- a/tools/mtmd/models/qwen3vl.cpp
++++ b/tools/mtmd/models/qwen3vl.cpp
+@@ -1,17 +1,25 @@
+ #include "models.h"
+ 
+ ggml_cgraph * clip_graph_qwen3vl::build() {
+-    GGML_ASSERT(model.patch_bias != nullptr);
+-    GGML_ASSERT(model.position_embeddings != nullptr);
++    const bool is_mage = proj_type == PROJECTOR_TYPE_MAGEVL;
++    GGML_ASSERT(is_mage || model.patch_bias != nullptr);
++    GGML_ASSERT(is_mage || model.position_embeddings != nullptr);
+     GGML_ASSERT(model.class_embedding == nullptr);
+ 
++    const int frame_count      = is_mage ? n_batch : 1;
+     const int batch_size       = 1;
+-    const int n_pos            = n_patches;
++    const int n_pos            = n_patches * frame_count;
+     const int num_position_ids = n_pos * 4; // m-rope requires 4 dim per position
+ 
+     norm_type norm_t = NORM_TYPE_NORMAL;
+ 
+-    int mrope_sections[4] = {d_head/4, d_head/4, d_head/4, d_head/4};
++    int mrope_sections[4] = {d_head/8, 3*d_head/16, 3*d_head/16, 0};
++    if (!is_mage) {
++        mrope_sections[0] = d_head/4;
++        mrope_sections[1] = d_head/4;
++        mrope_sections[2] = d_head/4;
++        mrope_sections[3] = d_head/4;
++    }
+ 
+     ggml_tensor * inp = build_inp_with_temporal_merge();
+ 
+@@ -20,14 +28,17 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
+         inp = ggml_permute(ctx0, inp, 1, 2, 0, 3);  // [w, h, c, b] -> [c, w, h, b]
+         inp = ggml_cont_4d(
+             ctx0, inp,
+-            n_embd * 2, n_patches_x / 2, n_patches_y, batch_size);
++            n_embd * 2, n_patches_x / 2, n_patches_y, frame_count);
+         inp = ggml_reshape_4d(
+             ctx0, inp,
+-            n_embd * 2, n_patches_x / 2, 2, batch_size * (n_patches_y / 2));
++            n_embd * 2, n_patches_x / 2, 2, frame_count * (n_patches_y / 2));
+         inp = ggml_permute(ctx0, inp, 0, 2, 1, 3);
+         inp = ggml_cont_3d(
+             ctx0, inp,
+-            n_embd, n_patches_x * n_patches_y, batch_size);
++            n_embd, n_patches_x * n_patches_y, frame_count);
++        if (is_mage && frame_count > 1) {
++            inp = ggml_cont_2d(ctx0, inp, n_embd, n_pos);
++        }
+     }
+ 
+     // add patch bias
+@@ -37,6 +48,7 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
+     }
+ 
+     // calculate absolute position embedding and apply
++    if (!is_mage) {
+     ggml_tensor * learned_pos_embd = resize_position_embeddings(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
+     learned_pos_embd = ggml_cont_4d(
+         ctx0, learned_pos_embd,
+@@ -50,12 +62,25 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
+         n_embd, n_patches_x * n_patches_y, batch_size);
+     inp = ggml_add(ctx0, inp, learned_pos_embd);
+     cb(inp, "inp_pos_emb", -1);
++    }
+ 
+     ggml_tensor * inpL = inp;
+ 
+-    ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, num_position_ids);
+-    ggml_set_name(positions, "positions");
+-    ggml_set_input(positions);
++    ggml_tensor * positions = nullptr;
++    ggml_tensor * mage_rope_cos = nullptr;
++    ggml_tensor * mage_rope_sin = nullptr;
++    if (is_mage) {
++        mage_rope_cos = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d_head, n_pos);
++        mage_rope_sin = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d_head, n_pos);
++        ggml_set_name(mage_rope_cos, "mage_rope_cos");
++        ggml_set_name(mage_rope_sin, "mage_rope_sin");
++        ggml_set_input(mage_rope_cos);
++        ggml_set_input(mage_rope_sin);
++    } else {
++        positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, num_position_ids);
++        ggml_set_name(positions, "positions");
++        ggml_set_input(positions);
++    }
+ 
+     // pre-layernorm
+     if (model.pre_ln_w) {
+@@ -100,13 +125,42 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
+             cb(Kcur, "Kcur", il);
+             cb(Vcur, "Vcur", il);
+ 
+-            // apply M-RoPE
+-            Qcur = ggml_rope_multi(
+-                ctx0, Qcur, positions, nullptr,
+-                d_head/2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+-            Kcur = ggml_rope_multi(
+-                ctx0, Kcur, positions, nullptr,
+-                d_head/2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
++            auto to_split_half = [&](ggml_tensor * x) {
++                x = ggml_cont(ctx0, x);
++                x = ggml_reshape_4d(ctx0, x, 2, d_head/2, n_head, n_pos);
++                x = ggml_permute(ctx0, x, 1, 0, 2, 3);
++                return ggml_cont_3d(ctx0, x, d_head, n_head, n_pos);
++            };
++            auto from_split_half = [&](ggml_tensor * x) {
++                x = ggml_reshape_4d(ctx0, x, d_head/2, 2, n_head, n_pos);
++                x = ggml_permute(ctx0, x, 1, 0, 2, 3);
++                return ggml_cont_3d(ctx0, x, d_head, n_head, n_pos);
++            };
++            if (is_mage) {
++                auto apply_mage_rope = [&](ggml_tensor * x) {
++                    ggml_tensor * rope_cos = ggml_reshape_3d(ctx0, mage_rope_cos, d_head, 1, n_pos);
++                    ggml_tensor * rope_sin = ggml_reshape_3d(ctx0, mage_rope_sin, d_head, 1, n_pos);
++                    ggml_tensor * split = to_split_half(x);
++                    const size_t half_bytes = ggml_row_size(split->type, d_head/2);
++                    ggml_tensor * even = ggml_view_3d(ctx0, split, d_head/2, n_head, n_pos,
++                                                     split->nb[1], split->nb[2], 0);
++                    ggml_tensor * odd  = ggml_view_3d(ctx0, split, d_head/2, n_head, n_pos,
++                                                     split->nb[1], split->nb[2], half_bytes);
++                    ggml_tensor * rotated = ggml_concat(ctx0, ggml_neg(ctx0, odd), even, 0);
++                    rotated = from_split_half(rotated);
++                    return ggml_add(ctx0, ggml_mul(ctx0, x, rope_cos),
++                                          ggml_mul(ctx0, rotated, rope_sin));
++                };
++                Qcur = apply_mage_rope(Qcur);
++                Kcur = apply_mage_rope(Kcur);
++            } else {
++                Qcur = ggml_rope_multi(
++                    ctx0, Qcur, positions, nullptr,
++                    d_head/2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
++                Kcur = ggml_rope_multi(
++                    ctx0, Kcur, positions, nullptr,
++                    d_head/2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
++            }
+ 
+             cb(Qcur, "Qcur_rope", il);
+             cb(Kcur, "Kcur_rope", il);
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 6ef4a9d3a..4d0336c34 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -685,6 +685,7 @@ struct mtmd_context {
+             case PROJECTOR_TYPE_QWEN2VL:
+             case PROJECTOR_TYPE_QWEN25VL:
+             case PROJECTOR_TYPE_QWEN3VL:
++            case PROJECTOR_TYPE_MAGEVL:
+             case PROJECTOR_TYPE_MIMOVL:
+                 {
+                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
+@@ -1178,29 +1179,25 @@ struct mtmd_tokenizer {
+         int n_merge_frames = 1;
+         if (ctx->ctx_v) {
+             n_merge_frames = clip_model_n_temporal_merge(ctx->ctx_v);
+-            GGML_ASSERT(n_merge_frames <= 2 && "we only support merging maximum 2 images for now; open an issue if this model supports merging more");
++            GGML_ASSERT(n_merge_frames > 0);
+         }
+ 
+-        // Build merged_bitmaps: each entry is a group of 1 or 2 bitmaps.
+-        // For consecutive mergeable bitmap parts, merge them and collapse the second part out of this->parts.
++        // Build merged_bitmaps from consecutive compatible frames.
+         std::vector<std::vector<const mtmd_bitmap *>> merged_bitmaps;
+         if (n_merge_frames > 1) {
+             for (size_t i = 0; i < parts.size(); ++i) {
+                 if (parts[i].bitmap == nullptr) {
+                     continue;
+                 }
+-                if (i + 1 < parts.size() && parts[i + 1].bitmap != nullptr) {
+-                    const mtmd_bitmap * bm_a = parts[i].bitmap;
+-                    const mtmd_bitmap * bm_b = parts[i + 1].bitmap;
+-                    if (bm_a->can_merge_with(*bm_b)) {
+-                        LOG_DBG("%s: merging 2 frames at part index %zu and %zu\n", __func__, i, i + 1);
+-                        merged_bitmaps.push_back({bm_a, bm_b});
+-                        parts.erase(parts.begin() + i + 1); // collapse the second bitmap part
+-                        continue;
+-                    }
++                std::vector<const mtmd_bitmap *> group = {parts[i].bitmap};
++                while ((int)group.size() < n_merge_frames && i + 1 < parts.size()
++                        && parts[i + 1].bitmap != nullptr
++                        && group.front()->can_merge_with(*parts[i + 1].bitmap)) {
++                    group.push_back(parts[i + 1].bitmap);
++                    parts.erase(parts.begin() + i + 1);
+                 }
+-                LOG_DBG("%s: no merging for part index %zu\n", __func__, i);
+-                merged_bitmaps.push_back({parts[i].bitmap});
++                LOG_DBG("%s: merged %zu frame(s) at part index %zu\n", __func__, group.size(), i);
++                merged_bitmaps.push_back(std::move(group));
+             }
+         } else {
+             for (const auto & p : parts) {
