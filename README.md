@@ -12,6 +12,10 @@ video and language benchmarks.
 *Mage-VL Studio: native Q8 GGUF analysis with a selected time range, dedicated
 static-text OCR, RAM/VRAM metrics and representative full-frame Highlights.*
 
+**Development disclosure:** code assistance and review were provided by
+OpenAI GPT-5.6 Sol. Final integration, testing and release decisions were made
+and verified by the repository maintainer.
+
 This GitHub repository contains the Docker runtime, patches and launch
 instructions. The Hugging Face repository contains the Q4/Q8 backbone and
 F16/Q8 vision GGUF artifacts.
