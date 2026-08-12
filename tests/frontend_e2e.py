@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
-BASE = "http://127.0.0.1:8080"
+BASE = os.environ.get("MAGE_E2E_BASE", "http://127.0.0.1:8080")
 VIDEO = Path(os.environ.get("MAGE_E2E_VIDEO", "testdata/video.mp4"))
 
 
