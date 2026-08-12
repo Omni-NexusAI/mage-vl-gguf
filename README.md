@@ -7,6 +7,11 @@ video and language benchmarks.
 
 **Model weights:** [JohnTdi/Mage-VL-GGUF on Hugging Face](https://huggingface.co/JohnTdi/Mage-VL-GGUF)
 
+![Mage-VL Studio analyzing a selected video range with OCR, runtime metrics and full-frame highlights](docs/mage-vl-studio.png)
+
+*Mage-VL Studio: native Q8 GGUF analysis with a selected time range, dedicated
+static-text OCR, RAM/VRAM metrics and representative full-frame Highlights.*
+
 This GitHub repository contains the Docker runtime, patches and launch
 instructions. The Hugging Face repository contains the Q4/Q8 backbone and
 F16/Q8 vision GGUF artifacts.
