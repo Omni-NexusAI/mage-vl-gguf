@@ -1,5 +1,71 @@
 # Mage-VL GGUF conversion and local inference
 
+## Native StreamMind gate
+
+This fork executes Microsoft's proactive StreamMind path entirely inside
+llama.cpp: Mage-ViT embeddings are grouped by codec timestamp, averaged over
+patches, passed through the stateful Mamba-1 EPFE, and scored by the four-layer
+Qwen3 gate classifier. It does not reconstruct Transformers tensors or keep a
+second BF16 model in VRAM.
+
+```bash
+cmake -S llama.cpp -B llama.cpp/build -DGGML_VULKAN=ON -DLLAMA_BUILD_EXAMPLES=ON
+cmake --build llama.cpp/build --target llama-streammind-e2e -j
+GGML_VK_VISIBLE_DEVICES=0 llama.cpp/build/bin/llama-streammind-e2e \
+  models/mage-vl-backbone-Q8_0.gguf models/mage-vit-mmproj-Q8_0.gguf \
+  models/mage-streammind-epfe-Q8_0.gguf models/mage-streammind-cls-Q8_0.gguf \
+  video.mcv
+```
+
+Each JSONL row contains the source frame, official silent/speak logits, speak
+probability, and the raw decision at Microsoft's `0.5` boundary. The gate is
+application-neutral: clients decide what a `speak` event means and may apply
+their own policy. `STREAMMIND_CHUNK=N` processes input incrementally while
+preserving recurrent state.
+
+### MP4, RTSP and HLS input
+
+`streammind_native.py` is a transport/preprocessing adapter. FFmpeg decodes the
+video and `codec-video-prep` builds Mage codec canvases; neither executes a
+neural model. Mage-ViT, the Mamba-1 EPFE and gate classifier all execute in the
+patched C++ llama.cpp runtime, so no Transformers checkpoint or BF16 duplicate
+is loaded.
+
+Install only the video preprocessor environment, then keep it active so
+`codec-video-prep` and `cv-preinfer` are on `PATH`:
+
+```bash
+python3.12 -m venv .venv-codec
+source .venv-codec/bin/activate
+pip install "codec-video-prep>=0.2.5"
+```
+
+Local MP4:
+
+```bash
+python tools/streammind_native.py video.mp4 \
+  --runner llama.cpp/build/bin/llama-streammind-e2e \
+  --backbone models/mage-vl-backbone-Q8_0.gguf \
+  --mmproj models/mage-vit-mmproj-Q8_0.gguf \
+  --epfe models/mage-streammind-epfe-Q8_0.gguf \
+  --classifier models/mage-streammind-cls-Q8_0.gguf \
+  --vulkan-device 0
+```
+
+RTSP camera and HLS use the same command; only the source changes:
+
+```bash
+python tools/streammind_native.py 'rtsp://user:password@camera/stream1' ...
+python tools/streammind_native.py 'https://host/live/playlist.m3u8' ...
+```
+
+The default transport segment is 4 seconds. Change it with
+`--segment-seconds`; this controls delivery latency, not the StreamMind memory
+horizon. EPFE state continues across every segment until the process exits.
+For local files, `--realtime` makes FFmpeg feed frames at playback speed. Each
+temporary MP4, codec canvas directory and MAGECV1 bundle is deleted after the
+native runner consumes it. `--keep-workdir` is intended only for debugging.
+
 Repeatable conversion files and local-inference instructions for
 [`microsoft/Mage-VL`](https://huggingface.co/microsoft/Mage-VL). The released
 GGUF weights were validated against the original BF16 checkpoint on image,
@@ -28,6 +94,7 @@ F16/Q8 vision GGUF artifacts.
 | Qwen3 language backbone GGUF in patched llama.cpp | Working: Vulkan, CUDA and CPU |
 | Mage-ViT `mmproj` conversion to F16/Q8 | Working and quality-validated |
 | Native Mage-ViT image/video inference | Working in the included llama.cpp patch |
+| Native stateful StreamMind live inference | Working with the included Q8 sidecars |
 
 The Docker images apply a small native runtime patch to pinned llama.cpp. Both
 the language backbone and Mage-ViT remain in their GGUF storage types during
@@ -41,8 +108,10 @@ inference; no Transformers process or BF16 reconstruction is involved.
 | `mage-vl-backbone-Q4_K_M.gguf` | 2.72 GB | Smaller and faster generation |
 | `mage-vit-mmproj-Q8_0.gguf` | 353 MB | Compact vision weights |
 | `mage-vit-mmproj-F16.gguf` | 661 MB | Maximum vision fidelity |
+| `mage-streammind-epfe-Q8_0.gguf` | 96.5 MB | Stateful live-stream memory |
+| `mage-streammind-cls-Q8_0.gguf` | 512.6 MB | Silent/speak gate classifier |
 
-Weights are intentionally not stored in Git. All four release artifacts are in
+Weights are intentionally not stored in Git. All six release artifacts are in
 the private [JohnTdi/Mage-VL-GGUF](https://huggingface.co/JohnTdi/Mage-VL-GGUF)
 model repository.
 
@@ -54,7 +123,7 @@ llama.cpp Web UI is disabled at build time; this avoids Node/npm and mutable UI
 downloads, while the gateway provides its own local upload page.
 
 This repository is the complete runtime distribution: Docker clones pinned
-llama.cpp, applies the Mage runtime and prefill patches from `patches/`, compiles it, and
+llama.cpp, applies the unified native Mage patch from `patches/`, compiles it, and
 starts `llama-server` with both GGUF files. A separate llama.cpp fork checkout
 is not required.
 
@@ -69,7 +138,9 @@ python3 -m venv .hf-venv
 .hf-venv/bin/pip install "huggingface_hub>=0.34"
 .hf-venv/bin/hf auth login
 .hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
-  mage-vl-backbone-Q8_0.gguf mage-vit-mmproj-Q8_0.gguf --local-dir models
+  mage-vl-backbone-Q8_0.gguf mage-vit-mmproj-Q8_0.gguf \
+  mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf \
+  --local-dir models
 
 cp .env.example .env
 # RADV needs both DRM nodes from the same GPU. Keep their host names unchanged.
@@ -105,34 +176,18 @@ curl --fail http://localhost:8080/v1/video/analyze \
   -F max_tokens=256
 ```
 
-### Continuous RTSP/HLS monitoring
+### Continuous live monitoring
 
-The live endpoint uses short, independent windows and schema-constrained JSON.
-Unlike uploaded videos, live windows are never added to the persistent preview
-cache: their MP4, codec canvases and MAGECV1 bundle are deleted after every
-decision. The prompt cache is disabled, so each decision replaces the previous
-slot context; the allocated KV buffer remains resident only for performance.
+Open Mage-VL Studio, select **Live stream**, paste an RTSP/RTMP, direct HTTP/HLS,
+localhost or supported page URL such as YouTube, configure the response policy,
+and select **Start live analysis**. The native process preserves StreamMind's
+recurrent EPFE state across transport segments. Mage-ViT encodes a segment once;
+the same embeddings feed the gate and any triggered Qwen response. Results with
+timestamps appear immediately below the player.
 
-```bash
-python3 tools/live_monitor.py 'rtsp://USER:PASSWORD@CAMERA_IP/stream1' \
-  --transport tcp --window 8 --quality 2
-```
-
-The monitor opens FFmpeg once, continuously segments the stream, submits only
-closed windows to `/v1/live/analyze-window`, and immediately deletes each local
-segment. Every output line contains timing data and a constrained decision with
-`people`, `scene`, `actions`, `visible_text`, `alarm` and `confidence`.
-
-For a 16 GiB GPU, 8-second windows and quality 2 are a practical starting point.
-On a Radeon AI PRO R9700, 720p H.264 windows took 3.0–3.5 seconds from completed
-upload to decision with zero persistent-cache growth. Source latency depends on
-the camera/network. Never actuate a siren from one model result: require repeated
-positive windows and combine them with motion/person events and a cooldown.
-
-```bash
-curl --fail http://localhost:8080/v1/live/analyze-window \
-  -F video=@window.mp4 -F quality=2 -F max_tokens=256
-```
+Transport segments, canvases and MAGECV1 bundles are temporary and deleted after
+consumption. Stop the live session before changing model settings. Source and
+processing latency depend on network, frame content and selected segment length.
 
 Stop the service with `docker compose --profile vulkan down`. Subsequent starts
 can omit `--build`:
@@ -161,6 +216,7 @@ Download every variant if you want to switch without downloading later:
 .hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
   mage-vl-backbone-Q8_0.gguf mage-vl-backbone-Q4_K_M.gguf \
   mage-vit-mmproj-Q8_0.gguf mage-vit-mmproj-F16.gguf \
+  mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf \
   --local-dir models
 ```
 
@@ -180,12 +236,31 @@ Container Toolkit. See [docker/README.md](docker/README.md).
 
 The public gateway exposes only the local upload page, `/health`,
 `/v1/image/analyze`, `/v1/video/prepare`, `/v1/video/analyze-prepared`,
-`/v1/video/analyze` and read-only
+`/v1/video/analyze`, the `/v1/live/sessions` session API and read-only
 codec-canvas previews; the internal llama-server listens
 only inside the container. Preprocessed videos are cached by content hash and
 all output-affecting preprocessing settings, so a repeated upload skips both
 transcoding and codec preprocessing. Video audio tracks are deliberately
 ignored: Mage-VL analyzes visual content, not speech or sound.
+
+The Live Stream panel accepts RTSP/RTMP, direct HTTP/HLS, localhost URLs and
+supported web pages such as YouTube (resolved inside the container with
+`yt-dlp`). It offers four response policies: periodic, every detected change,
+important changes only, and important changes plus a periodic report. Window
+length, minimum response gap, importance sensitivity, visual quality, response
+length, RTSP transport and the user prompt are configurable. Closed transport
+segments and their MAGECV1 workspaces are deleted immediately after inference;
+only the bounded in-memory result history remains. Stop a session explicitly
+before changing model settings.
+
+The optimized native live runtime encodes every video window with Mage-ViT
+exactly once. Its embeddings feed both StreamMind EPFE/classification and, only
+after a trigger, Qwen generation. Starting live mode unloads the ordinary
+upload `llama-server`; stopping live restores it, so two language backbones are
+never resident simultaneously. Each live result exposes
+`vision_encode_count=1` and `shared_vision_embeddings=true` as a runtime check.
+The Docker release includes the complete native StreamMind patch and both Q8
+EPFE/classifier sidecars are downloaded from the linked Hugging Face repository.
 
 The browser panel previews the local MP4 immediately, shows preprocessing and
 inference progress, renders the model answer and PP/TG metrics, and displays
@@ -347,9 +422,7 @@ must not replace the ROCm/CUDA environment used for inference.
 git clone https://github.com/ggml-org/llama.cpp
 cd llama.cpp
 git checkout a52077c4cabb4f3c0298329c9d2dd1324d5604cb
-git apply ../patches/llama.cpp-mage-conversion.patch
-git apply ../patches/llama.cpp-mage-runtime.patch
-git apply ../patches/llama.cpp-mage-prefill.patch
+git apply ../patches/llama.cpp-mage-native-streammind.patch
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements/requirements-convert_hf_to_gguf.txt

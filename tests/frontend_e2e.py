@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Browser E2E smoke test for the local Mage-VL Studio gateway."""
 
+import os
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 BASE = "http://127.0.0.1:8080"
-VIDEO = Path("/home/john/Downloads/claude.mp4")
+VIDEO = Path(os.environ.get("MAGE_E2E_VIDEO", "testdata/video.mp4"))
 
 
 def main() -> None:
+    if not VIDEO.is_file():
+        raise SystemExit(f"Set MAGE_E2E_VIDEO to a readable test video (missing: {VIDEO})")
     with sync_playwright() as pw:
         browser = pw.firefox.launch(headless=True)
         page = browser.new_page(viewport={"width": 1440, "height": 1000})

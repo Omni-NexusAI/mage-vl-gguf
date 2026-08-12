@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Feed MP4, RTSP or HLS into the native llama.cpp StreamMind runtime.
+
+FFmpeg and codec-video-prep only decode/rearrange pixels. Mage-ViT, Mamba EPFE,
+the gate classifier, and optional language generation stay in native llama.cpp.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import resource
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+
+def arguments() -> argparse.Namespace:
+    p = argparse.ArgumentParser()
+    p.add_argument("source", help="local video, RTSP URL, HLS URL, or other FFmpeg input")
+    p.add_argument("--runner", required=True, type=Path)
+    p.add_argument("--backbone", required=True, type=Path)
+    p.add_argument("--mmproj", required=True, type=Path)
+    p.add_argument("--epfe", required=True, type=Path)
+    p.add_argument("--classifier", required=True, type=Path)
+    p.add_argument("--packer", type=Path, default=Path(__file__).with_name("pack_mage_codec.py"))
+    p.add_argument("--codec-prep", default="codec-video-prep")
+    p.add_argument("--segment-seconds", type=float, default=4.0)
+    p.add_argument("--max-pixels", type=int, default=1024 * 1024)
+    p.add_argument("--sampled-frames", type=int, default=32)
+    # codec-video-prep currently gains little from decoder parallelism and its
+    # libavcodec path can SIGBUS under repeated segmented-video loads at >1.
+    # Keep the safe default; advanced users may benchmark a larger value.
+    p.add_argument("--threads", type=int, default=1)
+    p.add_argument("--vulkan-device", default="0")
+    p.add_argument("--keep-workdir", action="store_true")
+    p.add_argument("--startup-timeout", type=float, default=30.0)
+    p.add_argument("--rtsp-transport", choices=("tcp", "udp"), default="tcp")
+    p.add_argument("--realtime", action="store_true", help="pace local files at their native rate")
+    p.add_argument("--prompt", default="", help="generate a response when StreamMind triggers")
+    p.add_argument("--threshold", type=float, default=0.5)
+    p.add_argument("--max-tokens", type=int, default=128)
+    p.add_argument("--interval-segments", type=int, default=0,
+                   help="also generate periodically; 0 disables periodic generation")
+    return p.parse_args()
+
+
+def run_checked(command: list[str], timeout: float | None = None) -> None:
+    def enlarge_stack() -> None:
+        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
+        target = min(hard, 64 * 1024 * 1024) if hard != resource.RLIM_INFINITY else 64 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_STACK, (max(soft, target), hard))
+    result = subprocess.run(command, text=True, capture_output=True, timeout=timeout,
+                            preexec_fn=enlarge_stack)
+    if result.returncode:
+        detail = result.stderr or result.stdout or "no child-process diagnostics"
+        raise RuntimeError(f"command exited {result.returncode}: {command!r}\n{detail[-4000:]}")
+
+
+def complete_file(path: Path) -> bool:
+    """A segment is consumable once its size is unchanged across two polls."""
+    try:
+        first = path.stat().st_size
+        if first <= 0:
+            return False
+        time.sleep(0.08)
+        return path.stat().st_size == first
+    except FileNotFoundError:
+        return False
+
+
+def duration(path: Path) -> float:
+    result = subprocess.run([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", str(path),
+    ], text=True, capture_output=True)
+    try:
+        return float(result.stdout.strip()) if result.returncode == 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def emit_runner_line(line: str, stream_started: float) -> dict | None:
+    """Forward native JSON while attaching observable transport latency."""
+    try:
+        payload = json.loads(line)
+    except json.JSONDecodeError:
+        print(line, end="", flush=True)
+        return None
+    if "event" not in payload:
+        payload["stream_elapsed_seconds"] = time.monotonic() - stream_started
+    print(json.dumps(payload, separators=(",", ":")), flush=True)
+    return payload
+
+
+def prepare(segment: Path, output: Path, asset: Path, args: argparse.Namespace) -> None:
+    decoder_threads = max(1, args.threads)
+    command = [
+        args.codec_prep, "--video", str(segment), "--out_dir", str(asset),
+        "--num_sampled_frames", str(args.sampled_frames),
+        "--grouping_mode", "readiness", "--group_size", "32",
+        "--images_per_group", "4", "--patch", "16",
+        "--max_pixels", str(args.max_pixels), "--readiness_sum_threshold", "0",
+        "--min_group_frames", "8", "--max_group_frames", "64",
+        "--avoid_keyframes", "--canvas_format", "jpg",
+        "--thread_count", str(decoder_threads),
+    ]
+    # A newly closed fragmented MP4 can briefly race filesystem visibility on
+    # network/overlay filesystems. Retry once from a clean output directory.
+    # On SIGBUS (-7), also fall back to one decoder worker; this avoids a known
+    # libavcodec failure without hiding persistent corrupt-input errors.
+    try:
+        run_checked(command)
+    except RuntimeError as error:
+        shutil.rmtree(asset, ignore_errors=True)
+        time.sleep(0.2)
+        if "command exited -7:" in str(error):
+            command[-1] = "1"
+        run_checked(command)
+    run_checked([sys.executable, str(args.packer), str(asset), str(output)], 120)
+
+
+def main() -> int:
+    args = arguments()
+    if args.segment_seconds <= 0:
+        raise ValueError("--segment-seconds must be positive")
+    work = Path(tempfile.mkdtemp(prefix="mage-streammind-"))
+    segments = work / "segments"
+    segments.mkdir()
+    env = os.environ.copy()
+    env["GGML_VK_VISIBLE_DEVICES"] = args.vulkan_device
+    env["STREAMMIND_PROMPT"] = args.prompt
+    env["STREAMMIND_THRESHOLD"] = str(args.threshold)
+    env["STREAMMIND_MAX_TOKENS"] = str(args.max_tokens)
+    env["STREAMMIND_INTERVAL_SEGMENTS"] = str(args.interval_segments)
+    runner = subprocess.Popen(
+        [str(args.runner), str(args.backbone), str(args.mmproj), str(args.epfe),
+         str(args.classifier), "-"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
+        text=True, bufsize=1, env=env,
+    )
+    # Reset timestamps in each transport segment. StreamMind continuity is held
+    # by EPFE state, while each JSON row also carries a global timeline_index.
+    input_options: list[str] = []
+    if args.source.lower().startswith("rtsp://"):
+        input_options += ["-rtsp_transport", args.rtsp_transport]
+    if args.source.lower().startswith(("http://", "https://")):
+        input_options += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
+                          "-reconnect_on_http_error", "4xx,5xx", "-reconnect_delay_max", "5"]
+    if args.realtime and not args.source.lower().startswith(("rtsp://", "http://", "https://")):
+        input_options += ["-re"]
+    ffmpeg_command = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", *input_options, "-i", args.source,
+        "-map", "0:v:0", "-an", "-c:v", "libx264", "-preset", "veryfast",
+        "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-force_key_frames",
+        f"expr:gte(t,n_forced*{args.segment_seconds})", "-f", "segment",
+        "-segment_time", str(args.segment_seconds), "-reset_timestamps", "1",
+        str(segments / "%09d.mp4"),
+    ]
+    ffmpeg: subprocess.Popen | None = None
+    processed: set[Path] = set()
+    process_started = time.monotonic()
+    stream_started = process_started
+    assert runner.stdout and runner.stdin
+    output_lines: queue.Queue[str | None] = queue.Queue()
+
+    def read_runner() -> None:
+        for output_line in runner.stdout:
+            output_lines.put(output_line)
+        output_lines.put(None)
+
+    threading.Thread(target=read_runner, daemon=True).start()
+
+    def drain_runner(wait: float = 0.0) -> None:
+        first = True
+        while True:
+            try:
+                line = output_lines.get(timeout=wait if first else 0)
+            except queue.Empty:
+                return
+            first = False
+            if line is None:
+                return
+            emit_runner_line(line, stream_started)
+    try:
+        deadline = time.monotonic() + args.startup_timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("native StreamMind runner did not become ready")
+            try:
+                line = output_lines.get(timeout=min(0.2, remaining))
+            except queue.Empty:
+                if runner.poll() is not None:
+                    raise RuntimeError(f"native StreamMind runner exited with {runner.returncode}")
+                continue
+            if line is not None:
+                payload = emit_runner_line(line, stream_started)
+                try:
+                    if payload and payload.get("event") == "ready":
+                        print(json.dumps({"event": "runner_ready",
+                                          "startup_seconds": time.monotonic() - process_started}),
+                              flush=True)
+                        break
+                except json.JSONDecodeError:
+                    pass
+        # Transport latency starts when capture starts, not while the models
+        # are loading. Cold-start remains available in runner_ready above.
+        stream_started = time.monotonic()
+        ffmpeg = subprocess.Popen(ffmpeg_command)
+        while True:
+            candidates = sorted(segments.glob("*.mp4"))
+            # FFmpeg is still writing the last visible file. When it exits, the
+            # last file also becomes eligible.
+            eligible = candidates if ffmpeg.poll() is not None else candidates[:-1]
+            for segment in eligible:
+                if segment in processed or not complete_file(segment):
+                    continue
+                # codec-video-prep requires enough frames to form a readiness
+                # group. A tiny EOF tail carries no useful standalone window.
+                if duration(segment) < 0.5:
+                    print(json.dumps({"event": "segment_skipped", "segment": segment.name,
+                                      "reason": "short_eof_tail"}), flush=True)
+                    processed.add(segment)
+                    segment.unlink(missing_ok=True)
+                    continue
+                asset = work / f"codec-{segment.stem}"
+                bundle = work / f"{segment.stem}.mcv"
+                started = time.monotonic()
+                prepare(segment, bundle, asset, args)
+                runner.stdin.write(str(bundle) + "\n")
+                runner.stdin.flush()
+                processed.add(segment)
+                print(json.dumps({"event": "segment_submitted", "segment": segment.name,
+                                  "preprocess_seconds": time.monotonic() - started,
+                                  "stream_elapsed_seconds": time.monotonic() - stream_started,
+                                  "source_duration_seconds": duration(segment)}), flush=True)
+                shutil.rmtree(asset, ignore_errors=True)
+                segment.unlink(missing_ok=True)
+                # Bound producer lead. The runner emits one or more rows per
+                # submitted segment; draining stdout here prevents pipe growth
+                # and naturally slows FFmpeg/file ingestion when inference is
+                # behind real time.
+                drain_runner()
+            drain_runner(0.1)
+            if runner.poll() is not None:
+                raise RuntimeError(f"native StreamMind runner exited with {runner.returncode}")
+            if ffmpeg.poll() is not None and not set(segments.glob("*.mp4")) - processed:
+                break
+        runner.stdin.close()
+        code = ffmpeg.returncode or runner.wait()
+        drain_runner()
+        print(json.dumps({"event": "stream_complete",
+                          "wall_seconds": time.monotonic() - stream_started}), flush=True)
+        return code
+    finally:
+        if ffmpeg is not None and ffmpeg.poll() is None:
+            ffmpeg.terminate()
+        if runner.poll() is None:
+            runner.terminate()
+        if args.keep_workdir:
+            print(f"workdir={work}", file=sys.stderr)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

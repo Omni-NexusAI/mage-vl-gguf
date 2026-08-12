@@ -5,18 +5,22 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import fcntl
 import hashlib
 import json
 import os
 import signal
+import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -37,13 +41,17 @@ MAX_HEIGHT = int(os.getenv("MAGE_MAX_HEIGHT", "2160"))
 PREPROCESS_TIMEOUT = int(os.getenv("MAGE_PREPROCESS_TIMEOUT", "900"))
 MAX_PIXELS = int(os.getenv("MAGE_MAX_PIXELS", "150000"))
 SAMPLED_FRAMES = int(os.getenv("MAGE_SAMPLED_FRAMES", "256"))
-PREPROCESS_THREADS = int(os.getenv("MAGE_PREPROCESS_THREADS", "0"))
+PREPROCESS_THREADS = int(os.getenv("MAGE_PREPROCESS_THREADS", "1"))
 MAX_NEW_TOKENS = int(os.getenv("MAGE_MAX_NEW_TOKENS", "256"))
 MAX_PROMPT_CHARS = int(os.getenv("MAGE_MAX_PROMPT_CHARS", "32768"))
 PREPROCESS_CONCURRENCY = int(os.getenv("MAGE_PREPROCESS_CONCURRENCY", "1"))
 CACHE_MAX_BYTES = int(os.getenv("MAGE_CACHE_MAX_GB", "50")) * 1024 * 1024 * 1024
 LLAMA_SERVER = os.getenv("MAGE_LLAMA_SERVER", "llama-server")
 PACKER = os.getenv("MAGE_PACKER", "/opt/mage/pack_mage_codec.py")
+STREAMMIND_ADAPTER = os.getenv("MAGE_STREAMMIND_ADAPTER", "/opt/mage/streammind_native.py")
+STREAMMIND_RUNNER = os.getenv("MAGE_STREAMMIND_RUNNER", "/opt/llama/bin/llama-streammind-e2e")
+STREAMMIND_EPFE = os.getenv("MAGE_STREAMMIND_EPFE", "/models/mage-streammind-epfe-Q8_0.gguf")
+STREAMMIND_CLASSIFIER = os.getenv("MAGE_STREAMMIND_CLASSIFIER", "/models/mage-streammind-cls-Q8_0.gguf")
 LLAMA_BATCH_SIZE = int(os.getenv("MAGE_BATCH_SIZE", "2048"))
 LLAMA_UBATCH_SIZE = int(os.getenv("MAGE_UBATCH_SIZE", "512"))
 LLAMA_CACHE_TYPE_K = os.getenv("MAGE_CACHE_TYPE_K", "f16")
@@ -63,6 +71,7 @@ QUALITY_PRESETS = {
 
 _preprocess_slots = asyncio.Semaphore(PREPROCESS_CONCURRENCY)
 _inference_slots = asyncio.Semaphore(1)
+_inference_slots_sync = threading.RLock()
 _llama_process: subprocess.Popen | None = None
 _cache_state_lock = threading.Lock()
 _active_cache_keys: dict[str, int] = {}
@@ -74,7 +83,282 @@ _model_settings = {
     "cache_type_v": LLAMA_CACHE_TYPE_V,
 }
 _restart_lock = asyncio.Lock()
+_runtime_switch_lock = threading.Lock()
 _vram_baseline = 0
+_live_sessions_lock = threading.Lock()
+_live_sessions: dict[str, dict] = {}
+
+
+def _live_public(session: dict) -> dict:
+    public = {key: value for key, value in session.items()
+              if key not in {"stop", "thread", "process", "workspace", "last_signature"}}
+    public["results"] = list(public["results"])
+    public["errors"] = list(public["errors"])
+    return public
+
+
+def _resolve_live_source(source: str) -> str:
+    if source.startswith(("rtsp://", "rtmp://")) or source.endswith(".m3u8"):
+        return source
+    if source.startswith(("http://", "https://")):
+        # Direct media URLs work without yt-dlp. For web pages (including
+        # YouTube), resolve the best video-only/direct stream URL first.
+        is_page = any(host in source.casefold() for host in (
+            "youtube.com/", "youtu.be/", "twitch.tv/", "vimeo.com/"))
+        try:
+            result = subprocess.run(
+                ["yt-dlp", "--no-playlist", "-f", "bestvideo/best", "-g", source],
+                text=True, capture_output=True, timeout=30)
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.splitlines()[0].strip()
+            if is_page:
+                raise RuntimeError(f"yt-dlp could not resolve this page: {(result.stderr or result.stdout)[-1000:]}")
+        except subprocess.TimeoutExpired as exc:
+            if is_page:
+                raise RuntimeError("yt-dlp timed out while resolving the page") from exc
+        except OSError as exc:
+            if is_page:
+                raise RuntimeError("yt-dlp is required for webpage live sources") from exc
+        return source
+    raise ValueError("live source must be an RTSP, RTMP, HTTP(S), HLS or supported page URL")
+
+
+def _live_signature(decision: dict) -> tuple:
+    return (decision.get("people"), decision.get("scene", "").casefold().strip(),
+            decision.get("actions", "").casefold().strip(),
+            decision.get("visible_text", "").casefold().strip())
+
+
+def _live_should_trigger(mode: str, changed: bool, significant: bool, due: bool) -> bool:
+    return (mode == "interval" and due) or (mode == "every_change" and changed) \
+        or (mode == "significant" and changed and significant) \
+        or (mode == "hybrid" and (due or (changed and significant)))
+
+
+def _run_live_session_legacy(session_id: str) -> None:
+    with _live_sessions_lock:
+        session = _live_sessions[session_id]
+    workspace = Path(tempfile.mkdtemp(prefix=f"mage-live-session-{session_id[:8]}-"))
+    session["workspace"] = str(workspace)
+    pattern = workspace / "%09d.mp4"
+    process = None
+    try:
+        source = _resolve_live_source(session["source"])
+        command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"]
+        if source.startswith("rtsp://"):
+            command += ["-rtsp_transport", session["rtsp_transport"]]
+        command += ["-i", source, "-map", "0:v:0", "-an", "-c:v", "libx264",
+                    "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+                    "-force_key_frames", f"expr:gte(t,n_forced*{session['window_seconds']})",
+                    "-f", "segment", "-segment_time", str(session["window_seconds"]),
+                    "-reset_timestamps", "1", str(pattern)]
+        process = subprocess.Popen(command)
+        session["status"] = "running"
+        consumed: set[Path] = set()
+        segment_index = 0
+        last_emit = 0.0
+        last_signature = None
+        while not session["stop"].is_set():
+            files = sorted(workspace.glob("*.mp4"))
+            eligible = files if process.poll() is not None else files[:-1]
+            for path in eligible:
+                if path in consumed:
+                    continue
+                started = time.monotonic()
+                try:
+                    info = _probe(path)
+                    _validate_probe(info)
+                    bundle, prep_s, transcoded, normalize_s, canvases = _prepare_ephemeral_bundle(
+                        path, info["codec"], session["quality"], workspace / f"work-{segment_index}")
+                    gate_prompt = (
+                        "Analyze this consecutive live-video window. Return the schema only. Describe "
+                        "observable people, scene, actions and visible text. Set important_change=true "
+                        "only for a meaningful new action or event, not camera noise or static content. "
+                        "Set alarm=true only for an immediate safety threat. Judge importance relative "
+                        f"to this user instruction: {session['prompt']}"
+                    )
+                    with _inference_slots_sync:
+                        gate_response = _infer(bundle, gate_prompt, 256, "input_video",
+                                               "application/octet-stream", LIVE_DECISION_SCHEMA)
+                    if gate_response["choices"][0].get("finish_reason") == "length":
+                        raise RuntimeError("live gate JSON exceeded its internal token budget")
+                    gate = json.loads(gate_response["choices"][0]["message"]["content"])
+                    signature = _live_signature(gate)
+                    changed = last_signature is None or signature != last_signature
+                    significant = bool(gate.get("alarm")) or (
+                        bool(gate.get("important_change"))
+                        and float(gate.get("confidence", 0)) >= session["sensitivity"])
+                    now = time.monotonic()
+                    due = now - last_emit >= session["interval_seconds"]
+                    mode = session["mode"]
+                    trigger = _live_should_trigger(mode, changed, significant, due)
+                    answer = None
+                    if trigger and now - last_emit >= session["min_gap_seconds"]:
+                        with _inference_slots_sync:
+                            described = _infer(bundle, session["prompt"], session["max_tokens"])
+                        answer = described["choices"][0]["message"].get("content", "")
+                        last_emit = time.monotonic()
+                    result = {"segment": segment_index, "timestamp": time.time(),
+                              "window_seconds": info["duration"], "changed": changed,
+                              "significant": significant, "triggered": answer is not None,
+                              "gate": gate, "answer": answer,
+                              "preprocess_seconds": prep_s,
+                              "request_seconds": time.monotonic() - started,
+                              "canvas_count": canvases, "transcoded": transcoded}
+                    session["results"].append(result)
+                    session["results"][:] = session["results"][-session["history_limit"]:]
+                    session["processed_segments"] += 1
+                    last_signature = signature
+                except Exception as exc:
+                    session["errors"].append({"timestamp": time.time(), "message": str(exc)[-1000:]})
+                    session["errors"][:] = session["errors"][-20:]
+                finally:
+                    consumed.add(path)
+                    path.unlink(missing_ok=True)
+                    shutil.rmtree(workspace / f"work-{segment_index}", ignore_errors=True)
+                    segment_index += 1
+            if process.poll() is not None:
+                if process.returncode:
+                    raise RuntimeError(f"FFmpeg source exited with status {process.returncode}")
+                remaining = [path for path in workspace.glob("*.mp4") if path not in consumed]
+                if not remaining:
+                    break
+            time.sleep(0.1)
+        session["status"] = "stopped"
+    except Exception as exc:
+        session["status"] = "error"
+        session["errors"].append({"timestamp": time.time(), "message": str(exc)[-1000:]})
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        shutil.rmtree(workspace, ignore_errors=True)
+        session["finished_at"] = time.time()
+
+
+def _run_live_session(session_id: str) -> None:
+    """Run the shared-embedding native StreamMind + Qwen live pipeline."""
+    with _live_sessions_lock:
+        session = _live_sessions[session_id]
+    global _llama_process
+    process = None
+    try:
+        with _runtime_switch_lock:
+            if _llama_process is not None and _llama_process.poll() is None:
+                old = _llama_process
+                _llama_process = None
+                old.terminate()
+                try:
+                    old.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    old.kill()
+        for required in (STREAMMIND_ADAPTER, STREAMMIND_RUNNER, STREAMMIND_EPFE,
+                         STREAMMIND_CLASSIFIER, PACKER):
+            if not Path(required).exists():
+                raise RuntimeError(f"native live dependency is missing: {required}")
+        mode = session["mode"]
+        threshold = session["sensitivity"] if mode in {"significant", "hybrid"} else 0.5
+        # A value >1 disables change-triggered generation for interval-only.
+        if mode == "interval":
+            threshold = 1.1
+        interval_segments = 0
+        if mode in {"interval", "hybrid"}:
+            interval_segments = max(1, round(session["interval_seconds"] / session["window_seconds"]))
+        settings = _quality_settings(session["quality"])
+        command = [sys.executable, STREAMMIND_ADAPTER, _resolve_live_source(session["source"]),
+                   "--runner", STREAMMIND_RUNNER,
+                   "--backbone", os.getenv("MAGE_MODEL", "/models/mage-vl-backbone-Q8_0.gguf"),
+                   "--mmproj", os.getenv("MAGE_MMPROJ", "/models/mage-vit-mmproj-Q8_0.gguf"),
+                   "--epfe", STREAMMIND_EPFE, "--classifier", STREAMMIND_CLASSIFIER,
+                   "--packer", PACKER, "--segment-seconds", str(session["window_seconds"]),
+                   "--max-pixels", str(settings["max_pixels"]),
+                   "--sampled-frames", str(min(32, settings["sampled_frames"])),
+                   "--threads", str(max(1, PREPROCESS_THREADS)),
+                   "--prompt", session["prompt"], "--threshold", str(threshold),
+                   "--max-tokens", str(session["max_tokens"]),
+                   "--interval-segments", str(interval_segments),
+                   "--rtsp-transport", session["rtsp_transport"]]
+        env = os.environ.copy()
+        env["GGML_VK_VISIBLE_DEVICES"] = os.getenv("MAGE_LIVE_VULKAN_DEVICE", "0")
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, bufsize=1, env=env, start_new_session=True)
+        session["process"] = process
+        stderr_tail: collections.deque[str] = collections.deque(maxlen=200)
+
+        def drain_stderr() -> None:
+            assert process and process.stderr
+            for error_line in process.stderr:
+                stderr_tail.append(error_line)
+
+        threading.Thread(target=drain_stderr, daemon=True).start()
+        session["status"] = "running"
+        assert process.stdout
+        decisions: dict[int, list[dict]] = {}
+        for line in process.stdout:
+            if session["stop"].is_set():
+                break
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("event") not in {None, "response", "suppressed"}:
+                continue
+            try:
+                segment = int(record.get("segment", -1))
+            except (TypeError, ValueError):
+                continue
+            if "decision" in record:
+                decisions.setdefault(segment, []).append(record)
+                continue
+            if record.get("event") not in {"response", "suppressed"}:
+                continue
+            triggered = record["event"] == "response"
+            peak = float(record.get("peak_probability", 0))
+            result = {"segment": segment, "timestamp": time.time(),
+                      "window_seconds": session["window_seconds"],
+                      "changed": peak >= 0.5, "significant": peak >= session["sensitivity"],
+                      "triggered": triggered, "gate": {"peak_probability": peak,
+                      "timestamps": len(decisions.get(segment, []))},
+                      "answer": record.get("answer"),
+                      "request_seconds": float(record.get("generation_ms", 0)) / 1000,
+                      "vision_encode_count": int(record.get("vision_encode_count", 0)),
+                      "shared_vision_embeddings": int(record.get("vision_encode_count", 0)) == 1}
+            session["results"].append(result)
+            session["results"][:] = session["results"][-session["history_limit"]:]
+            session["processed_segments"] += 1
+            decisions.pop(segment, None)
+        if session["stop"].is_set():
+            session["status"] = "stopped"
+        else:
+            code = process.wait()
+            if code:
+                detail = "".join(stderr_tail)[-2000:]
+                raise RuntimeError(f"native live runner exited with status {code}: {detail}")
+            session["status"] = "stopped"
+    except Exception as exc:
+        session["status"] = "error"
+        session["errors"].append({"timestamp": time.time(), "message": str(exc)[-2000:]})
+    finally:
+        if process is not None and process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+        session.pop("process", None)
+        with _runtime_switch_lock:
+            if _llama_process is None and not any(
+                    s is not session and s["status"] in {"starting", "running", "stopping"}
+                    for s in _live_sessions.values()):
+                try:
+                    _llama_process = _start_llama()
+                except Exception as exc:
+                    session["errors"].append({"timestamp": time.time(),
+                                              "message": f"failed to restore upload runtime: {exc}"})
+        session["finished_at"] = time.time()
 
 
 class InferenceRequestError(RuntimeError):
@@ -194,6 +478,9 @@ async def lifespan(_: FastAPI):
         yield
     finally:
         watchdog.cancel()
+        with _live_sessions_lock:
+            for session in _live_sessions.values():
+                session["stop"].set()
         if _llama_process and _llama_process.poll() is None:
             _llama_process.terminate()
             try:
@@ -556,6 +843,12 @@ def _prepare_bundle(video: Path, content_hash: str, source_codec: str, quality: 
 
 def _infer(media_path: Path, prompt: str, max_tokens: int, media_type: str = "input_video",
            mime_type: str = "application/octet-stream", json_schema: dict | None = None) -> dict:
+    with _inference_slots_sync:
+        return _infer_unlocked(media_path, prompt, max_tokens, media_type, mime_type, json_schema)
+
+
+def _infer_unlocked(media_path: Path, prompt: str, max_tokens: int, media_type: str,
+                    mime_type: str, json_schema: dict | None) -> dict:
     media = base64.b64encode(media_path.read_bytes()).decode("ascii")
     if media_type == "image_url":
         media_part = {"type": "image_url", "image_url": {
@@ -603,9 +896,10 @@ LIVE_DECISION_SCHEMA = {
         "actions": {"type": "string", "maxLength": 100},
         "visible_text": {"type": "string", "maxLength": 80},
         "alarm": {"type": "boolean"},
+        "important_change": {"type": "boolean"},
         "confidence": {"type": "number", "minimum": 0, "maximum": 1},
     },
-    "required": ["people", "scene", "actions", "visible_text", "alarm", "confidence"],
+    "required": ["people", "scene", "actions", "visible_text", "alarm", "important_change", "confidence"],
     "additionalProperties": False,
 }
 
@@ -613,6 +907,7 @@ LIVE_DECISION_SCHEMA = {
 def _prepare_ephemeral_bundle(video: Path, source_codec: str, quality: int,
                               workspace: Path) -> tuple[Path, float, bool, float, int]:
     """Prepare one live window without writing to the persistent preview cache."""
+    workspace.mkdir(parents=True, exist_ok=True)
     settings = _quality_settings(quality)
     started = time.monotonic()
     normalized, transcoded, normalize_seconds = _normalize_video(
@@ -654,6 +949,11 @@ async def _save_upload(upload: UploadFile, destination: Path, limit: int = MAX_U
 
 @app.get("/health")
 def health():
+    with _live_sessions_lock:
+        live_active = any(s["status"] in {"starting", "running", "stopping"}
+                          for s in _live_sessions.values())
+    if live_active:
+        return JSONResponse({"status": "ok", "runtime": "live"})
     healthy = _llama_process is not None and _llama_process.poll() is None
     if healthy:
         try:
@@ -945,3 +1245,87 @@ async def analyze_live_window(
     finally:
         await video.close()
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@app.post("/v1/live/sessions")
+async def start_live_session(
+    source: str = Form(...),
+    prompt: str = Form(...),
+    mode: str = Form("hybrid"),
+    interval_seconds: float = Form(15),
+    min_gap_seconds: float = Form(4),
+    window_seconds: float = Form(4),
+    sensitivity: float = Form(0.7),
+    quality: int = Form(2),
+    max_tokens: int = Form(128),
+    rtsp_transport: str = Form("tcp"),
+):
+    if not source.strip() or len(source) > 4096:
+        raise HTTPException(400, "invalid live source")
+    if not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
+        raise HTTPException(400, "invalid prompt")
+    if mode not in {"interval", "every_change", "significant", "hybrid"}:
+        raise HTTPException(400, "invalid live policy mode")
+    if not 2 <= window_seconds <= 30 or not 1 <= interval_seconds <= 3600:
+        raise HTTPException(400, "window must be 2..30 s and interval 1..3600 s")
+    if not 0 <= min_gap_seconds <= 3600 or not 0 <= sensitivity <= 1:
+        raise HTTPException(400, "invalid debounce or sensitivity")
+    if quality not in QUALITY_PRESETS or not 1 <= max_tokens <= MAX_NEW_TOKENS:
+        raise HTTPException(400, "invalid quality or max_tokens")
+    if rtsp_transport not in {"tcp", "udp"}:
+        raise HTTPException(400, "invalid RTSP transport")
+    with _live_sessions_lock:
+        if any(s["status"] in {"starting", "running", "stopping"} for s in _live_sessions.values()):
+            raise HTTPException(409, "another live session is already active")
+    session_id = uuid.uuid4().hex
+    session = {
+        "id": session_id, "source": source.strip(), "prompt": prompt.strip(),
+        "mode": mode, "interval_seconds": interval_seconds,
+        "min_gap_seconds": min_gap_seconds, "window_seconds": window_seconds,
+        "sensitivity": sensitivity, "quality": quality, "max_tokens": max_tokens,
+        "rtsp_transport": rtsp_transport, "status": "starting",
+        "created_at": time.time(), "finished_at": None, "processed_segments": 0,
+        "results": [], "errors": [], "history_limit": 200,
+        "stop": threading.Event(),
+    }
+    thread = threading.Thread(target=_run_live_session, args=(session_id,), daemon=True)
+    session["thread"] = thread
+    with _live_sessions_lock:
+        _live_sessions[session_id] = session
+    thread.start()
+    return _live_public(session)
+
+
+@app.get("/v1/live/sessions/{session_id}")
+def get_live_session(session_id: str, after_segment: int = -1):
+    with _live_sessions_lock:
+        session = _live_sessions.get(session_id)
+        if session is None:
+            raise HTTPException(404, "live session not found")
+        public = _live_public(session)
+    public["results"] = [r for r in public["results"] if r["segment"] > after_segment]
+    return public
+
+
+@app.get("/v1/live/active")
+def get_active_live_session():
+    with _live_sessions_lock:
+        active = next((s for s in _live_sessions.values()
+                       if s["status"] in {"starting", "running", "stopping"}), None)
+        if active is None:
+            return {"active": False}
+        return {"active": True, "session": _live_public(active)}
+
+
+@app.post("/v1/live/sessions/{session_id}/stop")
+def stop_live_session(session_id: str):
+    with _live_sessions_lock:
+        session = _live_sessions.get(session_id)
+        if session is None:
+            raise HTTPException(404, "live session not found")
+        session["stop"].set()
+        session["status"] = "stopping"
+        process = session.get("process")
+        if process is not None and process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+        return _live_public(session)

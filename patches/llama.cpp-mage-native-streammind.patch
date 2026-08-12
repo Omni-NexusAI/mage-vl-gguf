@@ -1,0 +1,2289 @@
+From 86d4133681d2734c2b587bccefec2e89ea8c8700 Mon Sep 17 00:00:00 2001
+From: Mage-VL Community <mage-vl@localhost>
+Date: Wed, 12 Aug 2026 16:53:18 +0200
+Subject: [PATCH] Add native Mage-VL StreamMind and shared vision generation
+
+---
+ conversion/__init__.py                        |   2 +
+ conversion/mage.py                            |  80 +++++
+ examples/CMakeLists.txt                       |   2 +
+ examples/streammind-cls/CMakeLists.txt        |   5 +
+ examples/streammind-cls/streammind-cls.cpp    | 128 ++++++++
+ examples/streammind-e2e/CMakeLists.txt        |   6 +
+ examples/streammind-e2e/streammind-e2e.cpp    | 118 +++++++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |  26 +-
+ .../vulkan-shaders/rope_funcs.glsl            |   2 +-
+ .../ggml-vulkan/vulkan-shaders/ssm_scan.comp  |  28 +-
+ gguf-py/gguf/constants.py                     |   1 +
+ src/llama-arch.cpp                            |   6 +
+ src/llama-arch.h                              |   3 +
+ src/llama-batch.cpp                           |   5 +-
+ src/llama-graph.cpp                           |  34 +-
+ src/llama-graph.h                             |   4 +
+ src/llama-model.cpp                           |   3 +
+ src/llama-model.h                             |   7 +
+ src/models/mage-streammind.cpp                |  74 +++++
+ src/models/mamba-base.cpp                     |  19 +-
+ src/models/models.h                           |  12 +
+ tools/mtmd/clip-impl.h                        |   7 +
+ tools/mtmd/clip.cpp                           |  72 +++-
+ tools/mtmd/models/qwen2vl.cpp                 |   5 +
+ tools/mtmd/models/qwen3vl.cpp                 |  88 ++++-
+ tools/mtmd/mtmd-helper.cpp                    |  90 +++++
+ tools/mtmd/mtmd.cpp                           | 307 +++++++++++++++++-
+ tools/mtmd/mtmd.h                             |  13 +
+ tools/server/server-context.cpp               | 198 ++++++++---
+ 29 files changed, 1227 insertions(+), 118 deletions(-)
+ create mode 100644 conversion/mage.py
+ create mode 100644 examples/streammind-cls/CMakeLists.txt
+ create mode 100644 examples/streammind-cls/streammind-cls.cpp
+ create mode 100644 examples/streammind-e2e/CMakeLists.txt
+ create mode 100644 examples/streammind-e2e/streammind-e2e.cpp
+ create mode 100644 src/models/mage-streammind.cpp
+
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index 3b8bebdae..528aaaca5 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -88,6 +88,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "Gemma4ForConditionalGeneration": "gemma",
+     "Gemma4ForCausalLM": "gemma",
+     "Gemma4UnifiedForConditionalGeneration": "gemma",
++    "MageVLForConditionalGeneration": "mage",
+     "Gemma4UnifiedAssistantForCausalLM": "gemma",
+     "GemmaForCausalLM": "gemma",
+     "Glm4ForCausalLM": "glm",
+@@ -263,6 +264,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
+ 
+ 
+ MMPROJ_MODEL_MAP: dict[str, str] = {
++    "MageVLForConditionalGeneration": "mage",
+     "AudioFlamingo3ForConditionalGeneration": "ultravox",
+     "CogVLMForCausalLM": "cogvlm",
+     "DeepseekOCR2ForCausalLM": "deepseek",
+diff --git a/conversion/mage.py b/conversion/mage.py
+new file mode 100644
+index 000000000..497542a99
+--- /dev/null
++++ b/conversion/mage.py
+@@ -0,0 +1,80 @@
++from __future__ import annotations
++
++import re
++
++from typing import Callable, Iterable, TYPE_CHECKING
++
++if TYPE_CHECKING:
++    from torch import Tensor
++
++from .base import MmprojModel, ModelBase, gguf
++from .qwen import Qwen3Model
++
++
++@ModelBase.register("MageVLForConditionalGeneration")
++class MageVLTextModel(Qwen3Model):
++    model_arch = gguf.MODEL_ARCH.QWEN3
++
++    @classmethod
++    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
++        name, gen = item
++
++        if name.startswith("model.visual."):
++            return None
++
++        if name.startswith("model.language_model."):
++            name = name.replace("model.language_model.", "model.", 1)
++
++        return super().filter_tensors((name, gen))
++
++
++@ModelBase.register("MageVLForConditionalGeneration")
++class MageVLVisionModel(MmprojModel):
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.MAGEVL)
++        self.gguf_writer.add_vision_use_gelu(True)
++        self.gguf_writer.add_vision_spatial_merge_size(int(self.hparams_vision["spatial_merge_size"]))
++        self.gguf_writer.add_vision_attention_layernorm_eps(float(self.hparams_vision["layer_norm_eps"]))
++
++    @classmethod
++    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
++        name, gen = item
++        if not name.startswith("model.visual."):
++            return None
++        return super().filter_tensors((name.replace("model.visual.", "visual.", 1), gen))
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        suffix = name.rsplit(".", 1)[-1]
++        static_names = {
++            "visual.embeddings.patch_embedding.weight": "v.patch_embd.weight",
++            "visual.layernorm_pre.weight": "v.pre_ln.weight",
++            "visual.layernorm_pre.bias": "v.pre_ln.bias",
++            "visual.merger.ln_q.weight": "v.post_ln.weight",
++            "visual.merger.ln_q.bias": "v.post_ln.bias",
++            "visual.merger.mlp.0.weight": "mm.0.weight",
++            "visual.merger.mlp.0.bias": "mm.0.bias",
++            "visual.merger.mlp.2.weight": "mm.2.weight",
++            "visual.merger.mlp.2.bias": "mm.2.bias",
++        }
++        if name in static_names:
++            yield (static_names[name], data_torch)
++            return
++
++        match = re.fullmatch(r"visual\.encoder\.layers\.(\d+)\.(.+)\.(weight|bias)", name)
++        if match is None:
++            raise ValueError(f"Unexpected Mage-ViT tensor: {name}")
++
++        layer = int(match.group(1))
++        component = match.group(2)
++        component_names = {
++            "layer_norm1": "ln1",
++            "layer_norm2": "ln2",
++            "self_attn.qkv": "attn_qkv",
++            "self_attn.proj": "attn_out",
++            "mlp.fc1": "ffn_up",
++            "mlp.fc2": "ffn_down",
++        }
++        if component not in component_names:
++            raise ValueError(f"Unexpected Mage-ViT component: {component}")
++        yield (f"v.blk.{layer}.{component_names[component]}.{suffix}", data_torch)
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 39f802d25..98324c904 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -31,6 +31,8 @@ else()
+     add_subdirectory(simple-chat)
+     add_subdirectory(speculative)
+     add_subdirectory(speculative-simple)
++add_subdirectory(streammind-cls)
++add_subdirectory(streammind-e2e)
+     add_subdirectory(gen-docs)
+     add_subdirectory(training)
+     add_subdirectory(diffusion)
+diff --git a/examples/streammind-cls/CMakeLists.txt b/examples/streammind-cls/CMakeLists.txt
+new file mode 100644
+index 000000000..16aa44ff6
+--- /dev/null
++++ b/examples/streammind-cls/CMakeLists.txt
+@@ -0,0 +1,5 @@
++set(TARGET llama-streammind-cls)
++add_executable(${TARGET} streammind-cls.cpp)
++install(TARGETS ${TARGET} RUNTIME)
++target_link_libraries(${TARGET} PRIVATE llama)
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/examples/streammind-cls/streammind-cls.cpp b/examples/streammind-cls/streammind-cls.cpp
+new file mode 100644
+index 000000000..6ac45267c
+--- /dev/null
++++ b/examples/streammind-cls/streammind-cls.cpp
+@@ -0,0 +1,128 @@
++#include "llama.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <fstream>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++static void fail(const char * message) {
++    std::fprintf(stderr, "%s\n", message);
++    std::exit(1);
++}
++
++int main(int argc, char ** argv) {
++    if (argc != 4 && argc != 5) {
++        std::fprintf(stderr, "usage: %s [epfe.gguf] classifier.gguf input-f32.bin output-f32.bin\n", argv[0]);
++        return 2;
++    }
++    const bool combined = argc == 5;
++    const char * model_path = argv[combined ? 2 : 1];
++    const char * input_path = argv[combined ? 3 : 2];
++    const char * output_path = argv[combined ? 4 : 3];
++    llama_backend_init();
++    auto mp = llama_model_default_params();
++    mp.n_gpu_layers = std::getenv("STREAMMIND_CPU") ? 0 : 999;
++    llama_model * model = llama_model_load_from_file(model_path, mp);
++    if (!model) fail("could not load classifier model");
++    const int n_embd = llama_model_n_embd_inp(model);
++    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
++    if (n_embd != 2560 || n_vocab != 2) fail("unexpected model dimensions");
++    char model_desc[256] = {};
++    llama_model_desc(model, model_desc, sizeof(model_desc));
++    const bool is_epfe = !combined && std::string(model_path).find("epfe") != std::string::npos;
++
++    std::ifstream input(input_path, std::ios::binary | std::ios::ate);
++    if (!input) fail("could not open input");
++    const auto bytes = input.tellg();
++    if (bytes <= 0 || bytes % (n_embd * (int)sizeof(float)) != 0) fail("invalid input size");
++    const int n_tokens = bytes / (n_embd * sizeof(float));
++    if (!is_epfe && !combined && n_tokens % 2 != 0) fail("input must contain [perception, target] pairs");
++    const int n_pairs = is_epfe ? 1 : n_tokens / 2;
++    std::vector<float> embeddings((size_t)n_tokens * n_embd);
++    input.seekg(0); input.read(reinterpret_cast<char *>(embeddings.data()), bytes);
++
++    auto cp = llama_context_default_params();
++    cp.n_ctx = 128;
++    cp.n_batch = cp.n_ubatch = is_epfe ? n_tokens : 2;
++    cp.embeddings = is_epfe;
++    if (is_epfe) {
++        llama_context * ctx = llama_init_from_model(model, cp);
++        if (!ctx) fail("could not create EPFE context");
++        llama_batch batch = llama_batch_init(n_tokens, n_embd, 1);
++        batch.n_tokens = n_tokens;
++        for (int i = 0; i < n_tokens; ++i) {
++            std::copy_n(embeddings.data() + (size_t)i*n_embd, n_embd, batch.embd + (size_t)i*n_embd);
++            batch.pos[i] = i; batch.n_seq_id[i] = 1; batch.seq_id[i][0] = 0; batch.logits[i] = 1;
++        }
++        if (llama_decode(ctx, batch) != 0) fail("EPFE decode failed");
++        std::ofstream output(output_path, std::ios::binary);
++        for (int i = 0; i < n_tokens; ++i) {
++            const float * out = llama_get_embeddings_ith(ctx, i);
++            if (!out) fail("EPFE returned no embeddings");
++            output.write(reinterpret_cast<const char *>(out), (size_t)n_embd*sizeof(float));
++        }
++        llama_batch_free(batch); llama_free(ctx); llama_model_free(model); llama_backend_free();
++        return 0;
++    }
++    if (combined) {
++        llama_model * epfe = llama_model_load_from_file(argv[1], mp);
++        if (!epfe) fail("could not load EPFE model");
++        auto ep = llama_context_default_params();
++        ep.n_ctx = 128; ep.n_batch = ep.n_ubatch = n_tokens; ep.embeddings = true;
++        llama_context * ectx = llama_init_from_model(epfe, ep);
++        llama_batch eb = llama_batch_init(n_tokens, n_embd, 1); eb.n_tokens = n_tokens;
++        for (int i = 0; i < n_tokens; ++i) {
++            std::copy_n(embeddings.data() + (size_t)i*n_embd, n_embd, eb.embd + (size_t)i*n_embd);
++            eb.pos[i]=i; eb.n_seq_id[i]=1; eb.seq_id[i][0]=0; eb.logits[i]=1;
++        }
++        if (llama_decode(ectx, eb) != 0) fail("EPFE decode failed");
++        std::vector<float> perception((size_t)n_tokens*n_embd);
++        for (int i=0;i<n_tokens;++i) std::copy_n(llama_get_embeddings_ith(ectx,i),n_embd,perception.data()+(size_t)i*n_embd);
++        llama_batch_free(eb); llama_free(ectx); llama_model_free(epfe);
++
++        std::vector<float> logits((size_t)n_tokens*n_vocab);
++        for (int pair=0; pair<n_tokens; ++pair) {
++            llama_context * ctx=llama_init_from_model(model,cp);
++            std::vector<llama_token> tok={LLAMA_TOKEN_NULL,0};
++            std::vector<float> emb(2*(size_t)n_embd,0.0f);
++            std::copy_n(perception.data()+(size_t)pair*n_embd,n_embd,emb.data());
++            std::vector<llama_pos> pos={0,1}; std::vector<int32_t> ns={1,1};
++            llama_seq_id s0=0,s1=0; std::vector<llama_seq_id*> seq={&s0,&s1}; std::vector<int8_t> out={1,0};
++            llama_batch b={2,tok.data(),emb.data(),pos.data(),ns.data(),seq.data(),out.data()};
++            if(llama_decode(ctx,b)!=0) fail("gate classifier decode failed");
++            std::copy_n(llama_get_logits_ith(ctx,0),n_vocab,logits.data()+(size_t)pair*n_vocab);
++            llama_free(ctx);
++        }
++        std::ofstream output(output_path,std::ios::binary);
++        output.write(reinterpret_cast<const char*>(logits.data()),logits.size()*sizeof(float));
++        llama_model_free(model); llama_backend_free(); return 0;
++    }
++    std::vector<float> logits((size_t)n_pairs * n_vocab);
++    for (int pair = 0; pair < n_pairs; ++pair) {
++        llama_context * ctx = llama_init_from_model(model, cp);
++        if (!ctx) fail("could not create classifier context");
++        llama_batch batch = llama_batch_init(2, n_embd, 1);
++        batch.n_tokens = 2;
++        for (int i = 0; i < 2; ++i) {
++            std::copy_n(embeddings.data() + (size_t)(2*pair + i)*n_embd, n_embd,
++                        batch.embd + (size_t)i*n_embd);
++            batch.pos[i] = i;
++            batch.n_seq_id[i] = 1;
++            batch.seq_id[i][0] = 0;
++            batch.logits[i] = i == 0;
++        }
++        if (llama_decode(ctx, batch) != 0) fail("classifier decode failed");
++        const float * row = llama_get_logits_ith(ctx, 0);
++        std::copy_n(row, n_vocab, logits.data() + (size_t)pair*n_vocab);
++        llama_batch_free(batch);
++        llama_free(ctx);
++    }
++    std::ofstream output(output_path, std::ios::binary);
++    output.write(reinterpret_cast<const char *>(logits.data()), logits.size()*sizeof(float));
++    llama_model_free(model);
++    llama_backend_free();
++}
+diff --git a/examples/streammind-e2e/CMakeLists.txt b/examples/streammind-e2e/CMakeLists.txt
+new file mode 100644
+index 000000000..b1713c51c
+--- /dev/null
++++ b/examples/streammind-e2e/CMakeLists.txt
+@@ -0,0 +1,6 @@
++set(TARGET llama-streammind-e2e)
++add_executable(${TARGET} streammind-e2e.cpp)
++install(TARGETS ${TARGET} RUNTIME)
++target_link_libraries(${TARGET} PRIVATE llama mtmd)
++target_include_directories(${TARGET} PRIVATE ../../tools/mtmd)
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
+diff --git a/examples/streammind-e2e/streammind-e2e.cpp b/examples/streammind-e2e/streammind-e2e.cpp
+new file mode 100644
+index 000000000..5be533ff6
+--- /dev/null
++++ b/examples/streammind-e2e/streammind-e2e.cpp
+@@ -0,0 +1,118 @@
++#include "llama.h"
++#include "mtmd.h"
++#include "mtmd-helper.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <memory>
++#include <iostream>
++#include <string>
++#include <vector>
++#include <chrono>
++#include <sstream>
++
++static void die(const char * s) { std::fprintf(stderr, "%s\n", s); std::exit(1); }
++using clock_type = std::chrono::steady_clock;
++static double elapsed_ms(clock_type::time_point t) { return std::chrono::duration<double,std::milli>(clock_type::now()-t).count(); }
++
++static llama_context * make_ctx(llama_model * m, int batch, bool embeddings) {
++    auto p = llama_context_default_params();
++    p.n_ctx = std::max(128, batch); p.n_batch = p.n_ubatch = batch; p.embeddings = embeddings;
++    auto * c = llama_init_from_model(m, p); if (!c) die("context init failed"); return c;
++}
++
++struct epfe_session {
++    llama_context * ctx;
++    llama_pos pos = 0;
++    explicit epfe_session(llama_model * model, int max_batch) : ctx(make_ctx(model, max_batch, true)) {}
++    ~epfe_session() { llama_free(ctx); }
++
++    std::vector<float> push(const std::vector<float> & x, int n) {
++        std::vector<float> y((size_t)n*2560);
++        auto b=llama_batch_init(n,2560,1);b.n_tokens=n;
++        for(int i=0;i<n;++i){std::copy_n(x.data()+(size_t)i*2560,2560,b.embd+(size_t)i*2560);b.pos[i]=pos+i;b.n_seq_id[i]=1;b.seq_id[i][0]=0;b.logits[i]=1;}
++        if(llama_decode(ctx,b))die("EPFE decode failed");
++        for(int i=0;i<n;++i)std::copy_n(llama_get_embeddings_ith(ctx,i),2560,y.data()+(size_t)i*2560);
++        pos+=n;llama_batch_free(b);return y;
++    }
++};
++
++static std::vector<float> run_classifier(llama_model * model, const std::vector<float> & x, int n) {
++    auto p=llama_context_default_params();p.n_ctx=std::max(128,2*n);p.n_batch=p.n_ubatch=2*n;p.n_seq_max=n;
++    auto *ctx=llama_init_from_model(model,p);if(!ctx)die("classifier context init failed");
++    std::vector<llama_token>tok(2*n,0);std::vector<float>emb((size_t)2*n*2560,0);std::vector<llama_pos>pos(2*n);std::vector<int32_t>ns(2*n,1);std::vector<llama_seq_id>ids(2*n);std::vector<llama_seq_id*>seq(2*n);std::vector<int8_t>log(2*n,0);
++    for(int i=0;i<n;++i){tok[2*i]=LLAMA_TOKEN_NULL;std::copy_n(x.data()+(size_t)i*2560,2560,emb.data()+(size_t)2*i*2560);pos[2*i]=0;pos[2*i+1]=1;ids[2*i]=ids[2*i+1]=i;seq[2*i]=&ids[2*i];seq[2*i+1]=&ids[2*i+1];log[2*i]=1;}
++    llama_batch bat={2*n,tok.data(),emb.data(),pos.data(),ns.data(),seq.data(),log.data()};if(llama_decode(ctx,bat))die("classifier decode failed");
++    std::vector<float>out((size_t)n*2);for(int i=0;i<n;++i)std::copy_n(llama_get_logits_ith(ctx,2*i),2,out.data()+2*i);llama_free(ctx);return out;
++}
++
++struct encoded_chunk { const mtmd_input_chunk * chunk; std::vector<float> embd; };
++
++static std::string json_escape(const std::string & in) {
++    std::string out; out.reserve(in.size()+8);
++    for(char c:in){switch(c){case '\\':out+="\\\\";break;case '"':out+="\\\"";break;case '\n':out+="\\n";break;case '\r':out+="\\r";break;case '\t':out+="\\t";break;default:if((unsigned char)c>=32)out+=c;}}
++    return out;
++}
++
++static std::string token_piece(const llama_vocab * vocab, llama_token tok) {
++    char small[256]; int n=llama_token_to_piece(vocab,tok,small,sizeof(small),0,true);
++    if(n>=0)return std::string(small,n);std::string out((size_t)-n,'\0');n=llama_token_to_piece(vocab,tok,out.data(),out.size(),0,true);out.resize(std::max(0,n));return out;
++}
++
++static std::string generate_shared(llama_model * base, mtmd_context * vision,
++        const mtmd_input_chunks * chunks, const std::vector<encoded_chunk> & cache, int max_tokens) {
++    auto cp=llama_context_default_params();cp.n_ctx=16384;cp.n_batch=2048;cp.n_ubatch=512;
++    std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(base,cp),llama_free);if(!ctx)die("generation context init failed");
++    llama_pos pos=0;size_t image_idx=0,n=mtmd_input_chunks_size(chunks);
++    for(size_t i=0;i<n;++i){auto*c=mtmd_input_chunks_get(chunks,i);int r=0;if(mtmd_input_chunk_get_type(c)==MTMD_INPUT_CHUNK_TYPE_TEXT){r=mtmd_helper_eval_chunk_single(vision,ctx.get(),c,pos,0,2048,i+1==n,&pos);}else{if(image_idx>=cache.size())die("missing shared vision embedding");r=mtmd_helper_decode_image_chunk(vision,ctx.get(),c,const_cast<float*>(cache[image_idx++].embd.data()),pos,0,2048,&pos,nullptr,nullptr);}if(r)die("shared generation prefill failed");}
++    std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> smpl(llama_sampler_init_greedy(),llama_sampler_free);const llama_vocab*vocab=llama_model_get_vocab(base);std::string text;
++    for(int i=0;i<max_tokens;++i){llama_token tok=llama_sampler_sample(smpl.get(),ctx.get(),-1);llama_sampler_accept(smpl.get(),tok);if(llama_vocab_is_eog(vocab,tok))break;text+=token_piece(vocab,tok);llama_batch b=llama_batch_get_one(&tok,1);if(llama_decode(ctx.get(),b))die("shared generation decode failed");}
++    return text;
++}
++
++int main(int argc,char**argv){
++    if(argc<6){std::fprintf(stderr,"usage: %s backbone.gguf mmproj.gguf epfe.gguf classifier.gguf segment1.mcv [segment2.mcv ...]\n",argv[0]);return 2;}
++    llama_backend_init();auto mp=llama_model_default_params();mp.n_gpu_layers=999;
++    std::unique_ptr<llama_model,decltype(&llama_model_free)> base(llama_model_load_from_file(argv[1],mp),llama_model_free),epfe(llama_model_load_from_file(argv[3],mp),llama_model_free),cls(llama_model_load_from_file(argv[4],mp),llama_model_free);
++    if(!base||!epfe||!cls)die("model load failed");auto vp=mtmd_context_params_default();vp.use_gpu=true;vp.print_timings=true;vp.n_threads=64;
++    mtmd::context_ptr vision(mtmd_init_from_file(argv[2],base.get(),vp));if(!vision)die("mmproj load failed");
++    int max_batch=1024;if(const char*e=std::getenv("STREAMMIND_BATCH"))max_batch=std::max(1,std::atoi(e));
++    epfe_session epfe_state(epfe.get(),max_batch);int64_t timeline_offset=0;int segment_index=0;
++    const char*prompt_env=std::getenv("STREAMMIND_PROMPT");std::string user_prompt=prompt_env?prompt_env:"";float threshold=.5f;if(const char*e=std::getenv("STREAMMIND_THRESHOLD"))threshold=std::atof(e);int max_tokens=128;if(const char*e=std::getenv("STREAMMIND_MAX_TOKENS"))max_tokens=std::max(1,std::atoi(e));int interval=0;if(const char*e=std::getenv("STREAMMIND_INTERVAL_SEGMENTS"))interval=std::max(0,std::atoi(e));int last_generated=-1000000;
++    std::printf("{\"event\":\"ready\"}\n");std::fflush(stdout);
++    auto process = [&](const std::string & input) {
++      auto segment_started=clock_type::now();auto load_started=clock_type::now();
++      auto media=mtmd_helper_bitmap_init_from_file(vision.get(),input.c_str(),false);if(!media.bitmap)die("MAGECV1 load failed");
++      double container_ms=elapsed_ms(load_started);
++      mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());std::string prompt="<|im_start|>user\n"+std::string(mtmd_get_marker(vision.get()))+"\n"+user_prompt+"<|im_end|>\n<|im_start|>assistant\n";mtmd_input_text text{prompt.data(),prompt.size(),false,true};const mtmd_bitmap* bm[]={media.bitmap};
++      if(mtmd_tokenize(vision.get(),chunks.get(),&text,bm,1))die("media tokenize failed");
++      std::map<int32_t,std::pair<std::vector<double>,size_t>> sums;std::map<int32_t,double> seconds;std::vector<const mtmd_input_chunk*> images;
++      for(size_t i=0;i<mtmd_input_chunks_size(chunks.get());++i){auto*c=mtmd_input_chunks_get(chunks.get(),i);if(mtmd_input_chunk_get_type(c)==MTMD_INPUT_CHUNK_TYPE_IMAGE)images.push_back(c);}
++      auto vision_started=clock_type::now();std::vector<encoded_chunk> encoded;int vision_encode_count=0;
++      for(size_t first=0;first<images.size();){
++        mtmd::batch_ptr batch(mtmd_batch_init(vision.get()));size_t last=first;
++        for(;last<images.size();++last){int r=mtmd_batch_add_chunk(batch.get(),images[last]);if(r){if(last==first)die("cannot batch vision chunk");break;}}
++        if(mtmd_batch_encode(batch.get()))die("Mage-ViT encode failed");++vision_encode_count;
++        for(size_t i=first;i<last;++i){auto*c=images[i];size_t nt=mtmd_input_chunk_get_n_tokens(c);float*e=mtmd_batch_get_output_embd(batch.get(),c);encoded.push_back({c,std::vector<float>(e,e+nt*2560)});int32_t frame=-1;if(!mtmd_input_chunk_get_mage_timestamp_frame(c,&frame))continue;double sec=0;mtmd_input_chunk_get_mage_timestamp_seconds(c,&sec);seconds[frame]=sec;auto&v=sums[frame];if(v.first.empty())v.first.assign(2560,0);for(size_t t=0;t<nt;++t)for(int d=0;d<2560;++d)v.first[d]+=e[t*2560+d];v.second+=nt;}
++        first=last;
++      }
++      double vision_ms=elapsed_ms(vision_started);
++      if(sums.empty())die("no timestamped codec embeddings");std::vector<int32_t>frames;std::vector<float>means;for(auto&[f,v]:sums){frames.push_back(f);for(double z:v.first)means.push_back((float)(z/v.second));}
++      auto epfe_started=clock_type::now();auto perception=epfe_state.push(means,(int)frames.size());double epfe_ms=elapsed_ms(epfe_started);
++      auto classifier_started=clock_type::now();auto logits=run_classifier(cls.get(),perception,(int)frames.size());double classifier_ms=elapsed_ms(classifier_started);
++      float peak=0;for(size_t i=0;i<frames.size();++i){float a=logits[2*i],b=logits[2*i+1],p=1.f/(1.f+std::exp(a-b));peak=std::max(peak,p);std::printf("{\"segment\":%d,\"source\":\"%s\",\"frame\":%d,\"seconds\":%.9g,\"timeline_index\":%lld,\"silent_logit\":%.7g,\"speak_logit\":%.7g,\"speak_probability\":%.7g,\"decision\":\"%s\"}\n",segment_index,input.c_str(),frames[i],seconds[frames[i]],(long long)(timeline_offset+i),a,b,p,p>=threshold?"speak":"silent");}
++      bool triggered=!user_prompt.empty()&&(peak>=threshold||(interval>0&&segment_index-last_generated>=interval));double generation_ms=0;if(triggered){auto started=clock_type::now();std::string answer=generate_shared(base.get(),vision.get(),chunks.get(),encoded,max_tokens);generation_ms=elapsed_ms(started);last_generated=segment_index;std::printf("{\"event\":\"response\",\"segment\":%d,\"peak_probability\":%.7g,\"vision_encode_count\":%d,\"generation_ms\":%.3f,\"answer\":\"%s\"}\n",segment_index,peak,vision_encode_count,generation_ms,json_escape(answer).c_str());}else{std::printf("{\"event\":\"suppressed\",\"segment\":%d,\"peak_probability\":%.7g,\"vision_encode_count\":%d}\n",segment_index,peak,vision_encode_count);}
++      timeline_offset+=frames.size();mtmd_bitmap_free(media.bitmap);std::fflush(stdout);
++      std::fprintf(stderr,"STREAMMIND_TIMING {\"segment\":%d,\"timestamps\":%zu,\"container_ms\":%.3f,\"vision_ms\":%.3f,\"epfe_ms\":%.3f,\"classifier_ms\":%.3f,\"native_total_ms\":%.3f}\n",segment_index,frames.size(),container_ms,vision_ms,epfe_ms,classifier_ms,elapsed_ms(segment_started));
++      ++segment_index;
++    };
++    if(argc==6 && std::string(argv[5])=="-"){
++      std::string line;while(std::getline(std::cin,line)){if(!line.empty())process(line);}
++    } else {
++      for(int arg=5;arg<argc;++arg)process(argv[arg]);
++    }
++    llama_backend_free();
++}
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index a923755f9..c0091127b 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1067,6 +1067,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_gated_delta_net[4][2];
+     vk_pipeline pipeline_ssm_scan_f32_d128;
+     vk_pipeline pipeline_ssm_scan_f32_d256;
++    vk_pipeline pipeline_ssm_scan_f32_d16;
+     vk_pipeline pipeline_ssm_conv_f32;
+     vk_pipeline pipeline_ssm_conv_silu_f32;
+     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+@@ -5870,9 +5871,11 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     }
+ 
+     if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
++        ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d16,  "ssm_scan_16_f32",  ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {16,  device->subgroup_size}, 1, true, true);
+         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d128, "ssm_scan_128_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size}, 1, true, true);
+         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d256, "ssm_scan_256_f32", ssm_scan_subgroup_f32_len, ssm_scan_subgroup_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {256, device->subgroup_size}, 1, true, true);
+     } else {
++        ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d16,  "ssm_scan_16_f32",  ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {16,  device->subgroup_size, 16}, 1, true, true);
+         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d128, "ssm_scan_128_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {128, device->subgroup_size, 16}, 1, true, true);
+         ggml_vk_create_pipeline(device, device->pipeline_ssm_scan_f32_d256, "ssm_scan_256_f32", ssm_scan_f32_len, ssm_scan_f32_data, "main", 8, sizeof(vk_op_ssm_scan_push_constants), {1, 1, 1}, {256, device->subgroup_size, 16}, 1, true, true);
+     }
+@@ -11572,7 +11575,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+     case GGML_OP_SSM_SCAN:
+         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+             const uint32_t d_state = src0->ne[0];
+-            if (d_state == 128) {
++            if (d_state == 16) {
++                return ctx->device->pipeline_ssm_scan_f32_d16;
++            } else if (d_state == 128) {
+                 return ctx->device->pipeline_ssm_scan_f32_d128;
+             } else if (d_state == 256) {
+                 return ctx->device->pipeline_ssm_scan_f32_d256;
+@@ -12692,8 +12697,8 @@ static void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx,
+     const uint32_t n_tok = src1->ne[2];
+     const uint32_t n_seq = src1->ne[3];
+ 
+-    bool is_mamba2 = (src3->nb[1] == sizeof(float));
+-    GGML_ASSERT(is_mamba2);
++    const bool is_mamba2 = (src3->nb[1] == sizeof(float));
++    GGML_ASSERT(is_mamba2 || src3->ne[0] == src0->ne[0]);
+ 
+     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, src0, src1, src2, dst, dst->op);
+     GGML_ASSERT(pipeline != nullptr);
+@@ -12722,7 +12727,7 @@ static void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx,
+     std::array<uint32_t, 3> elements;
+ 
+     const uint32_t d_state = src0->ne[0];
+-    uint32_t num_subgroups = d_state / ctx->device->subgroup_size;
++    uint32_t num_subgroups = CEIL_DIV(d_state, ctx->device->subgroup_size);
+     const uint32_t num_workgroups_x = CEIL_DIV(n_head * head_dim, num_subgroups);
+     const uint32_t num_workgroups_y = n_seq;
+     elements = { num_workgroups_x, num_workgroups_y, 1 };
+@@ -18415,12 +18420,13 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 const uint32_t d_state = op->src[0]->ne[0];
+                 const uint32_t head_dim = op->src[0]->ne[1];
+ 
+-                bool is_mamba2 = (op->src[3] && op->src[3]->nb[1] == sizeof(float));
+-                if (!is_mamba2) {
+-                    return false;
+-                }
+-
+-                if ((d_state != 128 && d_state != 256) || head_dim % 16 != 0) {
++                // Mamba-2 stores one A value per head; Mamba-1 stores one per
++                // state and channel.  Use the tensor shape, not byte strides.
++                const bool is_mamba2 = op->src[3] && op->src[3]->ne[0] != (int64_t) d_state;
++                const bool shape_ok = is_mamba2
++                    ? ((d_state == 128 || d_state == 256) && head_dim % 16 == 0)
++                    : (d_state == 16 && head_dim == 1);
++                if (!shape_ok) {
+                     return false;
+                 }
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/rope_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/rope_funcs.glsl
+index 033587931..ff35182d0 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/rope_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/rope_funcs.glsl
+@@ -14,6 +14,7 @@ uint rope_a_coord(const uint i0, const uint i01, const uint i02, const uint i03,
+     return ix;
+ }
+ 
++
+ void rope_yarn(const float theta_extrap, const uint i0, out float cos_theta, out float sin_theta, rope_params p) {
+     float mscale = p.attn_factor;
+     // Get n-d rotational scaling corrected for extrapolation
+@@ -207,4 +208,3 @@ void rope_vision(const uint i0, const uint i1, const uint i2, const uint i3, rop
+     rope_data_d[idst + 0]        = ROPE_D_TYPE(x0*cos_theta - x1*sin_theta);
+     rope_data_d[idst + p.n_dims] = ROPE_D_TYPE(x0*sin_theta + x1*cos_theta);
+ }
+-
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/ssm_scan.comp b/ggml/src/ggml-vulkan/vulkan-shaders/ssm_scan.comp
+index c7416206d..0067ff65c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/ssm_scan.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/ssm_scan.comp
+@@ -11,7 +11,7 @@
+ layout(constant_id = 0) const uint D_STATE = 128;
+ layout(constant_id = 1) const uint SUBGROUP_SIZE = 32;
+ 
+-const uint32_t c_factor = D_STATE / SUBGROUP_SIZE;
++const uint32_t c_factor = (D_STATE + SUBGROUP_SIZE - 1) / SUBGROUP_SIZE;
+ 
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -76,23 +76,30 @@ void main() {
+     float state[c_factor];
+ 
+     [[unroll]] for (uint j = 0; j < c_factor; j++) {
+-        state[j] = s0[s0_base_idx + SUBGROUP_SIZE * j + lane];
++        const uint state_idx = SUBGROUP_SIZE * j + lane;
++        state[j] = state_idx < D_STATE ? s0[s0_base_idx + state_idx] : 0.0f;
+     }
+ 
+-    float a = A[A_base_idx];
++    const bool is_mamba2 = nb31 == 4;
+ 
+     for (uint i = 0; i < n_tok; i++) {
+         float dt_soft_plus = softplus(dt[dt_base_idx + i * stride_dt]);
+ 
+         float state_sum = 0.0f;
+ 
+-        const float dA   = exp(dt_soft_plus * a);
+         const float x_dt = x[x_base_idx + i * stride_x] * dt_soft_plus;
+         [[unroll]] for (uint j = 0; j < c_factor; j++) {
+-            float B_val = B[B_base_idx + i * stride_B + SUBGROUP_SIZE * j + lane];
+-            float C_val = C[C_base_idx + i * stride_C + SUBGROUP_SIZE * j + lane];
+-            state[j] = (state[j] * dA) + (B_val * x_dt);
+-            state_sum += state[j] * C_val;
++            const uint state_idx = SUBGROUP_SIZE * j + lane;
++            if (state_idx < D_STATE) {
++                float B_val = B[B_base_idx + i * stride_B + state_idx];
++                float C_val = C[C_base_idx + i * stride_C + state_idx];
++                // Mamba-2 stores one decay scalar per head. Mamba-1 stores an
++                // independent decay for every state element of every channel.
++                float a = is_mamba2 ? A[A_base_idx] : A[A_base_idx + state_idx];
++                float dA = exp(dt_soft_plus * a);
++                state[j] = (state[j] * dA) + (B_val * x_dt);
++                state_sum += state[j] * C_val;
++            }
+         }
+ 
+ #if USE_SUBGROUP_ADD
+@@ -119,6 +126,9 @@ void main() {
+     // write back the state
+     [[unroll]]
+     for (int j = 0; j < c_factor; j++) {
+-        d[s_base_idx + SUBGROUP_SIZE * j + lane] = state[j];
++        const uint state_idx = SUBGROUP_SIZE * j + lane;
++        if (state_idx < D_STATE) {
++            d[s_base_idx + state_idx] = state[j];
++        }
+     }
+ }
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index e6740287f..eed2aef53 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -5117,6 +5117,7 @@ class GGUFValueType(IntEnum):
+ 
+ 
+ class VisionProjectorType:
++    MAGEVL = "magevl"
+     GEMMA3 = "gemma3"
+     GEMMA3NV = "gemma3nv"
+     GEMMA3NA = "gemma3na"
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index b8231ba6f..3fc9bd981 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -61,6 +61,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_STARCODER2,       "starcoder2"       },
+     { LLM_ARCH_MAMBA,            "mamba"            },
+     { LLM_ARCH_MAMBA2,           "mamba2"           },
++    { LLM_ARCH_MAGE_STREAMMIND,  "mage_streammind"  },
+     { LLM_ARCH_JAMBA,            "jamba"            },
+     { LLM_ARCH_FALCON_H1,        "falcon-h1"        },
+     { LLM_ARCH_XVERSE,           "xverse"           },
+@@ -388,6 +389,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
+     { LLM_TENSOR_TOKEN_EMBD,                             "token_embd" },
+     { LLM_TENSOR_OUTPUT_NORM,                            "output_norm" },
++    { LLM_TENSOR_STREAMMIND_PRE,                         "streammind.pre" },
++    { LLM_TENSOR_STREAMMIND_POST,                        "streammind.post" },
+     { LLM_TENSOR_OUTPUT_NORM_LFM2,                       "token_embd_norm" }, // fix for wrong tensor name
+     { LLM_TENSOR_OUTPUT,                                 "output" },
+     { LLM_TENSOR_ROPE_FREQS,                             "rope_freqs" },
+@@ -650,6 +653,8 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
+     {LLM_TENSOR_DENSE_2_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
+     {LLM_TENSOR_DENSE_3_OUT,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}}, // Dense layer output
+     {LLM_TENSOR_OUTPUT_NORM,                {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
++    {LLM_TENSOR_STREAMMIND_PRE,             {LLM_TENSOR_LAYER_INPUT,     GGML_OP_MUL_MAT}},
++    {LLM_TENSOR_STREAMMIND_POST,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+     {LLM_TENSOR_OUTPUT_NORM_LFM2,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_DEC_OUTPUT_NORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+     {LLM_TENSOR_ENC_OUTPUT_NORM,            {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+@@ -951,6 +956,7 @@ bool llm_arch_is_recurrent(const llm_arch & arch) {
+     switch (arch) {
+         case LLM_ARCH_MAMBA:
+         case LLM_ARCH_MAMBA2:
++        case LLM_ARCH_MAGE_STREAMMIND:
+         case LLM_ARCH_RWKV6:
+         case LLM_ARCH_RWKV6QWEN2:
+         case LLM_ARCH_RWKV7:
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 47adc3d68..83663f06c 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -66,6 +66,7 @@ enum llm_arch {
+     LLM_ARCH_STARCODER2,
+     LLM_ARCH_MAMBA,
+     LLM_ARCH_MAMBA2,
++    LLM_ARCH_MAGE_STREAMMIND,
+     LLM_ARCH_JAMBA,
+     LLM_ARCH_FALCON_H1,
+     LLM_ARCH_XVERSE,
+@@ -400,6 +401,8 @@ enum llm_tensor {
+     LLM_TENSOR_DENSE_3_OUT,
+     LLM_TENSOR_OUTPUT,
+     LLM_TENSOR_OUTPUT_NORM,
++    LLM_TENSOR_STREAMMIND_PRE,
++    LLM_TENSOR_STREAMMIND_POST,
+     LLM_TENSOR_OUTPUT_NORM_LFM2, // fix for wrong tensor name
+     LLM_TENSOR_ROPE_FREQS,
+     LLM_TENSOR_ROPE_FACTORS_LONG,
+diff --git a/src/llama-batch.cpp b/src/llama-batch.cpp
+index 2b98a552f..2f7971acc 100644
+--- a/src/llama-batch.cpp
++++ b/src/llama-batch.cpp
+@@ -48,6 +48,9 @@ bool llama_batch_allocr::init(
+ 
+     if (batch.token) {
+         for (int32_t i = 0; i < batch.n_tokens; ++i) {
++            if (batch.embd && batch.token[i] == LLAMA_TOKEN_NULL) {
++                continue; // mixed batch: this row is supplied by batch.embd
++            }
+             if (batch.token[i] < 0 || (uint32_t) batch.token[i] >= vocab.n_tokens()) {
+                 LLAMA_LOG_ERROR("%s: invalid token[%d] = %d\n", __func__, i, batch.token[i]);
+                 return false;
+@@ -783,7 +786,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
+             //     if the current batch is text, we need to broadcast the same position across all RoPE sections
+             //     otherwise, the input batch is image embeddings, we copy the positions as-is
+             // if we are not using M-RoPE, there is only one position per token (this loop runs only once)
+-            size_t src_off = batch.token ? 0 : j*batch.n_tokens;
++            size_t src_off = (batch.token && !batch.embd) ? 0 : j*batch.n_tokens;
+             udata->pos[j*n_tokens + i] = batch.pos[src_off + idxs[i]];
+         }
+ 
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 2be3b75fb..746df78c9 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -67,8 +67,20 @@ static bool can_reuse_kq_mask(
+ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+     if (ubatch->token) {
+         const int64_t n_tokens = ubatch->n_tokens;
+-
+-        ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
++        if (ubatch->embd) {
++            std::vector<llama_token> safe_tokens(n_tokens);
++            std::vector<float> mask(n_tokens);
++            for (int64_t i = 0; i < n_tokens; ++i) {
++                const bool use_embd = ubatch->token[i] == LLAMA_TOKEN_NULL;
++                safe_tokens[i] = use_embd ? 0 : ubatch->token[i];
++                mask[i] = use_embd ? 1.0f : 0.0f;
++            }
++            ggml_backend_tensor_set(tokens, safe_tokens.data(), 0, n_tokens*ggml_element_size(tokens));
++            GGML_ASSERT(embd_mask);
++            ggml_backend_tensor_set(embd_mask, mask.data(), 0, n_tokens*sizeof(float));
++        } else {
++            ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
++        }
+     }
+ 
+     if (ubatch->embd) {
+@@ -85,6 +97,8 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
+ 
+     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
+     res &= (!params.ubatch.embd)  || (embd   &&   embd->ne[1] == params.ubatch.n_tokens);
++    const int mode = params.ubatch.token ? (params.ubatch.embd ? 2 : 0) : 1;
++    res &= input_mode == mode;
+ 
+     return res;
+ }
+@@ -2323,7 +2337,21 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd) const {
+     assert(ggml_are_same_shape (inps[0], inps[1]));
+     assert(ggml_are_same_stride(inps[0], inps[1]));
+ 
+-    ggml_tensor * cur = ggml_build_forward_select(gf, inps.data(), inps.size(), ubatch.token ? 0 : 1);
++    ggml_tensor * cur = nullptr;
++    if (ubatch.token && ubatch.embd) {
++        inp->input_mode = 2;
++        inp->embd_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, ubatch.n_tokens);
++        cb(inp->embd_mask, "inp_embd_mask", -1);
++        ggml_set_input(inp->embd_mask);
++        ggml_tensor * mask = ggml_repeat(ctx0, inp->embd_mask, inps[0]);
++        // token + mask * (embedding - token), avoiding an allocated scalar
++        // constant because model graphs are built in a no-alloc ggml context.
++        cur = ggml_add(ctx0, inps[0],
++                ggml_mul(ctx0, mask, ggml_sub(ctx0, inps[1], inps[0])));
++    } else {
++        inp->input_mode = ubatch.token ? 0 : 1;
++        cur = ggml_build_forward_select(gf, inps.data(), inps.size(), ubatch.token ? 0 : 1);
++    }
+ 
+     if (n_embd_inp != n_embd) {
+         cur = ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 32d8d395a..2ce4fdcea 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -132,6 +132,10 @@ public:
+ 
+     ggml_tensor * tokens = nullptr; // I32 [n_batch]
+     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
++    ggml_tensor * embd_mask = nullptr; // F32 [n_batch], 1 selects embd over token
++
++    // 0 = token ids, 1 = embeddings, 2 = mixed token ids and embeddings
++    int input_mode = -1;
+ 
+     const int64_t n_embd = 0;
+ };
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 2e60c131d..740434e3b 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -158,6 +158,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_mamba(params);
+         case LLM_ARCH_MAMBA2:
+             return new llama_model_mamba2(params);
++        case LLM_ARCH_MAGE_STREAMMIND:
++            return new llama_model_mage_streammind(params);
+         case LLM_ARCH_JAMBA:
+             return new llama_model_jamba(params);
+         case LLM_ARCH_XVERSE:
+@@ -2564,6 +2566,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_BLOOM:
+         case LLM_ARCH_MAMBA:
+         case LLM_ARCH_MAMBA2:
++        case LLM_ARCH_MAGE_STREAMMIND:
+         case LLM_ARCH_JAMBA:
+         case LLM_ARCH_JINA_BERT_V2:
+         case LLM_ARCH_T5:
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 1dd090438..f1b7d2c6f 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -592,6 +592,13 @@ struct llama_model {
+     struct ggml_tensor * output_b        = nullptr;
+     struct ggml_tensor * output_norm_enc = nullptr;
+ 
++    // Mage-VL StreamMind EPFE projections.  The recurrent mixer itself uses
++    // layers[0].ssm_* so it shares llama.cpp's native recurrent-state path.
++    struct ggml_tensor * streammind_pre   = nullptr;
++    struct ggml_tensor * streammind_pre_b = nullptr;
++    struct ggml_tensor * streammind_post   = nullptr;
++    struct ggml_tensor * streammind_post_b = nullptr;
++
+ 
+     // NVFP4 per-tensor scale2, input_scale for LM head
+     struct ggml_tensor * output_s    = nullptr;
+diff --git a/src/models/mage-streammind.cpp b/src/models/mage-streammind.cpp
+new file mode 100644
+index 000000000..d60ceb80d
+--- /dev/null
++++ b/src/models/mage-streammind.cpp
+@@ -0,0 +1,74 @@
++#include "models.h"
++
++void llama_model_mage_streammind::load_arch_hparams(llama_model_loader & ml) {
++    ml.get_key(LLM_KV_SSM_CONV_KERNEL,    hparams.ssm_d_conv);
++    ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner);
++    ml.get_key(LLM_KV_SSM_STATE_SIZE,     hparams.ssm_d_state);
++    ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank);
++    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS, hparams.f_norm_eps);
++    hparams.ssm_dt_b_c_rms = false;
++    type = LLM_TYPE_UNKNOWN;
++}
++
++void llama_model_mage_streammind::load_arch_tensors(llama_model_loader &) {
++    LLAMA_LOAD_LOCALS;
++    const int64_t d_conv  = hparams.ssm_d_conv;
++    const int64_t d_inner = hparams.ssm_d_inner;
++    const int64_t d_state = hparams.ssm_d_state;
++    const int64_t dt_rank = hparams.ssm_dt_rank;
++
++    // Dummy token embeddings are required by the generic embedding-input
++    // interface. StreamMind always supplies Mage-ViT vectors directly.
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++    streammind_pre   = create_tensor(tn(LLM_TENSOR_STREAMMIND_PRE, "weight"), {n_embd, n_embd}, 0);
++    streammind_pre_b = create_tensor(tn(LLM_TENSOR_STREAMMIND_PRE, "bias"),   {n_embd}, 0);
++    streammind_post   = create_tensor(tn(LLM_TENSOR_STREAMMIND_POST, "weight"), {n_embd, n_embd}, 0);
++    streammind_post_b = create_tensor(tn(LLM_TENSOR_STREAMMIND_POST, "bias"),   {n_embd}, 0);
++
++    auto & layer = layers[0];
++    layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", 0), {n_embd}, 0);
++    layer.attn_norm_b = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "bias",   0), {n_embd}, 0);
++    layer.ssm_in      = create_tensor(tn(LLM_TENSOR_SSM_IN, "weight", 0), {n_embd, 2*d_inner}, 0);
++    layer.ssm_conv1d  = create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "weight", 0), {d_conv, d_inner}, 0);
++    layer.ssm_conv1d_b= create_tensor(tn(LLM_TENSOR_SSM_CONV1D, "bias", 0), {d_inner}, 0);
++    layer.ssm_x       = create_tensor(tn(LLM_TENSOR_SSM_X, "weight", 0), {d_inner, dt_rank + 2*d_state}, 0);
++    layer.ssm_dt      = create_tensor(tn(LLM_TENSOR_SSM_DT, "weight", 0), {dt_rank, d_inner}, 0);
++    layer.ssm_dt_b    = create_tensor(tn(LLM_TENSOR_SSM_DT, "bias", 0), {d_inner}, 0);
++    layer.ssm_a       = create_tensor(tn(LLM_TENSOR_SSM_A, 0), {d_state, d_inner}, 0);
++    layer.ssm_d       = create_tensor(tn(LLM_TENSOR_SSM_D, 0), {d_inner}, 0);
++    layer.ssm_out     = create_tensor(tn(LLM_TENSOR_SSM_OUT, "weight", 0), {d_inner, n_embd}, 0);
++
++    output_norm   = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++    output_norm_b = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "bias"),   {n_embd}, 0);
++}
++
++std::unique_ptr<llm_graph_context> llama_model_mage_streammind::build_arch_graph(const llm_graph_params & params) const {
++    return std::make_unique<graph>(*this, params);
++}
++
++llama_model_mage_streammind::graph::graph(const llama_model & model, const llm_graph_params & params)
++    : llm_build_mamba_base(params) {
++    ggml_tensor * inp = build_inp_embd(model.tok_embd);
++    ggml_tensor * cur = ggml_add(ctx0, ggml_mul_mat(ctx0, model.streammind_pre, inp),
++                                  ggml_cast(ctx0, model.streammind_pre_b, GGML_TYPE_F32));
++    cur = ggml_leaky_relu(ctx0, cur, 0.01f, false);
++
++    auto * rs_inp = build_rs_inp();
++    ggml_tensor * residual = cur;
++    // LayerNorm affine tensors are F16 in the checkpoint while the recurrent
++    // scan is F32. Cast explicitly so CPU and Vulkan use the same arithmetic.
++    cur = ggml_norm(ctx0, cur, hparams.f_norm_eps);
++    cur = ggml_mul(ctx0, cur, ggml_cast(ctx0, model.layers[0].attn_norm, GGML_TYPE_F32));
++    cur = ggml_add(ctx0, cur, ggml_cast(ctx0, model.layers[0].attn_norm_b, GGML_TYPE_F32));
++    cur = build_mamba_layer(rs_inp, cur, model, ubatch, 0);
++    cur = ggml_add(ctx0, cur, residual);
++    cur = ggml_norm(ctx0, cur, hparams.f_norm_eps);
++    cur = ggml_mul(ctx0, cur, ggml_cast(ctx0, model.output_norm, GGML_TYPE_F32));
++    cur = ggml_add(ctx0, cur, ggml_cast(ctx0, model.output_norm_b, GGML_TYPE_F32));
++
++    cur = ggml_leaky_relu(ctx0, cur, 0.01f, false);
++    cur = ggml_add(ctx0, ggml_mul_mat(ctx0, model.streammind_post, cur),
++                         ggml_cast(ctx0, model.streammind_post_b, GGML_TYPE_F32));
++    res->t_embd = cur;
++    ggml_build_forward_expand(gf, cur);
++}
+diff --git a/src/models/mamba-base.cpp b/src/models/mamba-base.cpp
+index fd3fe3f03..11a15a6d7 100644
+--- a/src/models/mamba-base.cpp
++++ b/src/models/mamba-base.cpp
+@@ -72,10 +72,15 @@ ggml_tensor * llm_build_mamba_base::build_mamba_layer(llm_graph_input_rs * inp,
+         // then permute away the ne[0] dimension,
+         // and then you're left with the resulting x tensor.
+         // For simultaneous sequences, all sequences need to have the same length.
+-        x = ggml_ssm_conv(ctx0, conv_x, layer.ssm_conv1d);
++        // CPU's reference SSM convolution consumes F32 kernels.  Casting here
++        // also keeps CPU/Vulkan behavior identical for BF16/F16 checkpoints.
++        ggml_tensor * conv_w = layer.ssm_conv1d->type == GGML_TYPE_F32
++            ? layer.ssm_conv1d : ggml_cast(ctx0, layer.ssm_conv1d, GGML_TYPE_F32);
++        x = ggml_ssm_conv(ctx0, conv_x, conv_w);
+ 
+         // bias
+-        x = ggml_add(ctx0, x, layer.ssm_conv1d_b);
++        x = ggml_add(ctx0, x, layer.ssm_conv1d_b->type == GGML_TYPE_F32
++                ? layer.ssm_conv1d_b : ggml_cast(ctx0, layer.ssm_conv1d_b, GGML_TYPE_F32));
+ 
+         x = ggml_silu(ctx0, x);
+     }
+@@ -102,12 +107,14 @@ ggml_tensor * llm_build_mamba_base::build_mamba_layer(llm_graph_input_rs * inp,
+ 
+         // {dt_rank, d_inner} @ {dt_rank, n_seq_tokens, n_seqs} => {d_inner, n_seq_tokens, n_seqs}
+         dt = build_lora_mm(layer.ssm_dt, dt);
+-        dt = ggml_add(ctx0, dt, layer.ssm_dt_b);
++        dt = ggml_add(ctx0, dt, layer.ssm_dt_b->type == GGML_TYPE_F32
++                ? layer.ssm_dt_b : ggml_cast(ctx0, layer.ssm_dt_b, GGML_TYPE_F32));
+ 
+         cur = x;
+         x   = ggml_reshape_4d(ctx0, x, head_dim, n_head, n_seq_tokens, n_seqs);
+ 
+-        ggml_tensor * A = layer.ssm_a;
++        ggml_tensor * A = layer.ssm_a->type == GGML_TYPE_F32
++                ? layer.ssm_a : ggml_cast(ctx0, layer.ssm_a, GGML_TYPE_F32);
+ 
+         // use the states and the indices provided by build_recurrent_state
+         // (this is necessary in order to properly use the states before they are overwritten,
+@@ -133,7 +140,9 @@ ggml_tensor * llm_build_mamba_base::build_mamba_layer(llm_graph_input_rs * inp,
+ 
+         // TODO: skip computing output earlier for unused tokens
+ 
+-        y = ggml_add(ctx0, y, ggml_mul(ctx0, cur, layer.ssm_d));
++        ggml_tensor * ssm_d = layer.ssm_d->type == GGML_TYPE_F32
++                ? layer.ssm_d : ggml_cast(ctx0, layer.ssm_d, GGML_TYPE_F32);
++        y = ggml_add(ctx0, y, ggml_mul(ctx0, cur, ssm_d));
+         y = ggml_swiglu_split(ctx0, ggml_cont(ctx0, z), y);
+ 
+         // {d_inner, n_embd} @ {d_inner, n_seq_tokens, n_seqs} => {n_embd, n_seq_tokens, n_seqs}
+diff --git a/src/models/models.h b/src/models/models.h
+index 7c813be6e..94874b4cf 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -921,6 +921,18 @@ struct llama_model_mamba2 : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++struct llama_model_mage_streammind : public llama_model_base {
++    llama_model_mage_streammind(const struct llama_model_params & params) : llama_model_base(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++
++    struct graph : public llm_build_mamba_base {
++        graph(const llama_model & model, const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ 
+ struct llama_model_jamba : public llama_model_base {
+     llama_model_jamba(const struct llama_model_params & params) : llama_model_base(params) {}
+diff --git a/tools/mtmd/clip-impl.h b/tools/mtmd/clip-impl.h
+index acfecdde8..7db7acee3 100644
+--- a/tools/mtmd/clip-impl.h
++++ b/tools/mtmd/clip-impl.h
+@@ -407,6 +407,7 @@ enum projector_type {
+     PROJECTOR_TYPE_GLM_EDGE,
+     PROJECTOR_TYPE_QWEN2VL,
+     PROJECTOR_TYPE_QWEN3VL,
++    PROJECTOR_TYPE_MAGEVL,
+     PROJECTOR_TYPE_STEP3VL,
+     PROJECTOR_TYPE_GEMMA3,
+     PROJECTOR_TYPE_GEMMA3NV,
+@@ -467,6 +468,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
+     { PROJECTOR_TYPE_QWEN2VL,           "qwen2vl_merger"},
+     { PROJECTOR_TYPE_QWEN25VL,          "qwen2.5vl_merger"},
+     { PROJECTOR_TYPE_QWEN3VL,           "qwen3vl_merger"},
++    { PROJECTOR_TYPE_MAGEVL,            "magevl"},
+     { PROJECTOR_TYPE_STEP3VL,           "step3vl"},
+     { PROJECTOR_TYPE_GEMMA3,            "gemma3"},
+     { PROJECTOR_TYPE_GEMMA3NV,          "gemma3nv"},
+@@ -745,11 +747,16 @@ static void clip_log_internal(enum ggml_log_level level, const char * format, ..
+ struct clip_image_f32_batch {
+     std::vector<clip_image_f32> entries;
+     bool is_audio = false;
++    // Optional flattened [t, h, w] coordinates, one triple per input patch.
++    // Mage codec-native inputs use the source-frame coordinates emitted by
++    // codec-video-prep instead of synthesizing dense canvas coordinates.
++    std::vector<int32_t> patch_positions;
+ 
+     clip_image_f32_batch clone() const {
+         clip_image_f32_batch new_batch{
+             /* entries  */ {},
+             /* is_audio */ is_audio,
++            /* patch_positions */ patch_positions,
+         };
+         new_batch.entries.reserve(entries.size());
+         for (const auto & entry : entries) {
+diff --git a/tools/mtmd/clip.cpp b/tools/mtmd/clip.cpp
+index 3b6105629..132518305 100644
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -939,6 +939,7 @@ static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const
+                 builder = std::make_unique<clip_graph_qwen2vl>(ctx, img);
+             } break;
+         case PROJECTOR_TYPE_QWEN3VL:
++        case PROJECTOR_TYPE_MAGEVL:
+             {
+                 builder = std::make_unique<clip_graph_qwen3vl>(ctx, img);
+             } break;
+@@ -1546,6 +1547,7 @@ struct clip_model_loader {
+                 case PROJECTOR_TYPE_QWEN2VL:
+                 case PROJECTOR_TYPE_QWEN25VL:
+                 case PROJECTOR_TYPE_QWEN3VL:
++                case PROJECTOR_TYPE_MAGEVL:
+                     {
+                         hparams.n_merge = 2; // default value for Qwen 2 and 2.5
+                         hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
+@@ -1555,7 +1557,7 @@ struct clip_model_loader {
+                         hparams.set_limit_image_tokens(8, 4096);
+                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
+-                        if (hparams.image_min_pixels < warn_min_pixels) {
++                        if (model.proj_type != PROJECTOR_TYPE_MAGEVL && hparams.image_min_pixels < warn_min_pixels) {
+                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
+                             LOG_WRN("%s: if you encounter problems with accuracy, try adding --image-min-tokens 1024\n", __func__);
+                             LOG_WRN("%s: more info: https://github.com/ggml-org/llama.cpp/issues/16842\n\n", __func__);
+@@ -2291,6 +2293,7 @@ struct clip_model_loader {
+                     model.mm_1_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"));
+                 } break;
+             case PROJECTOR_TYPE_QWEN3VL:
++            case PROJECTOR_TYPE_MAGEVL:
+                 {
+                     model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
+                     model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"));
+@@ -3739,6 +3742,7 @@ int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img) {
+         case PROJECTOR_TYPE_QWEN2VL:
+         case PROJECTOR_TYPE_QWEN25VL:
+         case PROJECTOR_TYPE_QWEN3VL:
++        case PROJECTOR_TYPE_MAGEVL:
+         case PROJECTOR_TYPE_EXAONE4_5:
+         case PROJECTOR_TYPE_MIMOVL:
+         case PROJECTOR_TYPE_GLM4V:
+@@ -3764,6 +3768,7 @@ int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img) {
+         case PROJECTOR_TYPE_QWEN2VL:
+         case PROJECTOR_TYPE_QWEN25VL:
+         case PROJECTOR_TYPE_QWEN3VL:
++        case PROJECTOR_TYPE_MAGEVL:
+         case PROJECTOR_TYPE_EXAONE4_5:
+         case PROJECTOR_TYPE_MIMOVL:
+         case PROJECTOR_TYPE_GLM4V:
+@@ -3843,6 +3848,7 @@ int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img) {
+         case PROJECTOR_TYPE_QWEN2VL:
+         case PROJECTOR_TYPE_QWEN25VL:
+         case PROJECTOR_TYPE_QWEN3VL:
++        case PROJECTOR_TYPE_MAGEVL:
+         case PROJECTOR_TYPE_EXAONE4_5:
+         case PROJECTOR_TYPE_MIMOVL:
+         case PROJECTOR_TYPE_MINIMAX_M3:
+@@ -4352,6 +4358,63 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+ 
+                 set_input_i32("positions", positions);
+             } break;
++        case PROJECTOR_TYPE_MAGEVL:
++            {
++                const int merge_ratio = hparams.n_merge;
++                const int pw = image_size_width  / patch_size;
++                const int ph = image_size_height / patch_size;
++                const int total_pos = n_pos * n_batch_cur;
++                std::vector<int> positions(total_pos * 4, 0);
++                if (!imgs.patch_positions.empty()) {
++                    GGML_ASSERT(imgs.patch_positions.size() == static_cast<size_t>(total_pos) * 3);
++                    for (int pos = 0; pos < total_pos; ++pos) {
++                        positions[                  pos] = imgs.patch_positions[3 * pos + 0];
++                        positions[    total_pos + pos] = imgs.patch_positions[3 * pos + 1];
++                        positions[2 * total_pos + pos] = imgs.patch_positions[3 * pos + 2];
++                    }
++                } else {
++                    int ptr = 0;
++                    for (int t = 0; t < n_batch_cur; ++t) {
++                        for (int y = 0; y < ph; y += merge_ratio) {
++                            for (int x = 0; x < pw; x += merge_ratio) {
++                                for (int dy = 0; dy < merge_ratio; dy++) {
++                                    for (int dx = 0; dx < merge_ratio; dx++) {
++                                        positions[                  ptr] = t;
++                                        positions[    total_pos + ptr] = y + dy;
++                                        positions[2 * total_pos + ptr] = x + dx;
++                                        ptr++;
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++                const int head_dim = hparams.n_embd / hparams.n_head;
++                const int half_dim = head_dim / 2;
++                GGML_ASSERT(head_dim % 2 == 0 && half_dim % 16 == 0);
++                const int unit = half_dim / 16;
++                const int axis_sizes[3] = {4 * unit, 6 * unit, 6 * unit};
++                std::vector<float> rope_cos(static_cast<size_t>(head_dim) * total_pos);
++                std::vector<float> rope_sin(static_cast<size_t>(head_dim) * total_pos);
++                for (int pos = 0; pos < total_pos; ++pos) {
++                    const int coords[3] = {
++                        positions[pos], positions[total_pos + pos], positions[2*total_pos + pos]};
++                    for (int channel = 0; channel < head_dim; ++channel) {
++                        const int k = channel % half_dim;
++                        const int axis = k < axis_sizes[0] ? 0 :
++                            (k < axis_sizes[0] + axis_sizes[1] ? 1 : 2);
++                        const int offset = axis == 0 ? 0 :
++                            (axis == 1 ? axis_sizes[0] : axis_sizes[0] + axis_sizes[1]);
++                        const int j = k - offset;
++                        const int size = axis_sizes[axis];
++                        const float freq = coords[axis] * std::pow(10000.0f, -(float)j / size);
++                        rope_cos[(size_t)pos * head_dim + channel] = std::cos(freq);
++                        rope_sin[(size_t)pos * head_dim + channel] = std::sin(freq);
++                    }
++                }
++                set_input_f32("mage_rope_cos", rope_cos);
++                set_input_f32("mage_rope_sin", rope_sin);
++            } break;
+         case PROJECTOR_TYPE_STEP3VL:
+             {
+                 std::vector<int32_t> pos_data(n_pos);
+@@ -5227,7 +5290,8 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+     if (embeddings != nullptr) {
+         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
+         const int n_tokens_out = embeddings->ne[1];
+-        const int expected_n_tokens_out = clip_n_output_tokens(ctx, &imgs.entries[0]);
++        const int expected_n_tokens_out = clip_n_output_tokens(ctx, &imgs.entries[0])
++            * (ctx->proj_type() == PROJECTOR_TYPE_MAGEVL ? n_batch_cur : 1);
+         if (n_tokens_out != expected_n_tokens_out) {
+             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
+             GGML_ABORT("Invalid number of output tokens");
+@@ -5378,6 +5442,8 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
+         case PROJECTOR_TYPE_QWEN3VL:
+             // main path + deepstack paths
+             return ctx->model.mm_1_b->ne[0] * (1 + ctx->model.n_deepstack_layers);
++        case PROJECTOR_TYPE_MAGEVL:
++            return ctx->model.mm_1_b->ne[0];
+         case PROJECTOR_TYPE_MIMOVL:
+             return ctx->model.mm_1_w->ne[1];
+         case PROJECTOR_TYPE_STEP3VL:
+@@ -5467,6 +5533,8 @@ int clip_model_n_temporal_merge(const struct clip_ctx * ctx) {
+         case PROJECTOR_TYPE_QWEN25VL:
+         case PROJECTOR_TYPE_QWEN3VL:
+             return 2;
++        case PROJECTOR_TYPE_MAGEVL:
++            return 4;
+         default:
+             return 1;
+     }
+diff --git a/tools/mtmd/models/qwen2vl.cpp b/tools/mtmd/models/qwen2vl.cpp
+index 2220c2692..066211c0e 100644
+--- a/tools/mtmd/models/qwen2vl.cpp
++++ b/tools/mtmd/models/qwen2vl.cpp
+@@ -9,6 +9,11 @@ ggml_tensor * clip_graph_qwen2vl::build_inp_with_temporal_merge() {
+     const size_t nb1 = ggml_row_size(inp_raw->type, img.nx());
+     const size_t nb2 = ggml_row_size(inp_raw->type, img.nx() * img.ny());
+ 
++    if (model.patch_embeddings_1 == nullptr) {
++        return ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_raw,
++                            patch_size, patch_size, 0, 0, 1, 1);
++    }
++
+     if (n_batch == 1) {
+         // still image input
+         return ggml_add(ctx0,
+diff --git a/tools/mtmd/models/qwen3vl.cpp b/tools/mtmd/models/qwen3vl.cpp
+index 48626b221..624dda7d4 100644
+--- a/tools/mtmd/models/qwen3vl.cpp
++++ b/tools/mtmd/models/qwen3vl.cpp
+@@ -1,17 +1,25 @@
+ #include "models.h"
+ 
+ ggml_cgraph * clip_graph_qwen3vl::build() {
+-    GGML_ASSERT(model.patch_bias != nullptr);
+-    GGML_ASSERT(model.position_embeddings != nullptr);
++    const bool is_mage = proj_type == PROJECTOR_TYPE_MAGEVL;
++    GGML_ASSERT(is_mage || model.patch_bias != nullptr);
++    GGML_ASSERT(is_mage || model.position_embeddings != nullptr);
+     GGML_ASSERT(model.class_embedding == nullptr);
+ 
++    const int frame_count      = is_mage ? n_batch : 1;
+     const int batch_size       = 1;
+-    const int n_pos            = n_patches;
++    const int n_pos            = n_patches * frame_count;
+     const int num_position_ids = n_pos * 4; // m-rope requires 4 dim per position
+ 
+     norm_type norm_t = NORM_TYPE_NORMAL;
+ 
+-    int mrope_sections[4] = {d_head/4, d_head/4, d_head/4, d_head/4};
++    int mrope_sections[4] = {d_head/8, 3*d_head/16, 3*d_head/16, 0};
++    if (!is_mage) {
++        mrope_sections[0] = d_head/4;
++        mrope_sections[1] = d_head/4;
++        mrope_sections[2] = d_head/4;
++        mrope_sections[3] = d_head/4;
++    }
+ 
+     ggml_tensor * inp = build_inp_with_temporal_merge();
+ 
+@@ -20,14 +28,17 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
+         inp = ggml_permute(ctx0, inp, 1, 2, 0, 3);  // [w, h, c, b] -> [c, w, h, b]
+         inp = ggml_cont_4d(
+             ctx0, inp,
+-            n_embd * 2, n_patches_x / 2, n_patches_y, batch_size);
++            n_embd * 2, n_patches_x / 2, n_patches_y, frame_count);
+         inp = ggml_reshape_4d(
+             ctx0, inp,
+-            n_embd * 2, n_patches_x / 2, 2, batch_size * (n_patches_y / 2));
++            n_embd * 2, n_patches_x / 2, 2, frame_count * (n_patches_y / 2));
+         inp = ggml_permute(ctx0, inp, 0, 2, 1, 3);
+         inp = ggml_cont_3d(
+             ctx0, inp,
+-            n_embd, n_patches_x * n_patches_y, batch_size);
++            n_embd, n_patches_x * n_patches_y, frame_count);
++        if (is_mage && frame_count > 1) {
++            inp = ggml_cont_2d(ctx0, inp, n_embd, n_pos);
++        }
+     }
+ 
+     // add patch bias
+@@ -37,6 +48,7 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
+     }
+ 
+     // calculate absolute position embedding and apply
++    if (!is_mage) {
+     ggml_tensor * learned_pos_embd = resize_position_embeddings(GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
+     learned_pos_embd = ggml_cont_4d(
+         ctx0, learned_pos_embd,
+@@ -50,12 +62,25 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
+         n_embd, n_patches_x * n_patches_y, batch_size);
+     inp = ggml_add(ctx0, inp, learned_pos_embd);
+     cb(inp, "inp_pos_emb", -1);
++    }
+ 
+     ggml_tensor * inpL = inp;
+ 
+-    ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, num_position_ids);
+-    ggml_set_name(positions, "positions");
+-    ggml_set_input(positions);
++    ggml_tensor * positions = nullptr;
++    ggml_tensor * mage_rope_cos = nullptr;
++    ggml_tensor * mage_rope_sin = nullptr;
++    if (is_mage) {
++        mage_rope_cos = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d_head, n_pos);
++        mage_rope_sin = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d_head, n_pos);
++        ggml_set_name(mage_rope_cos, "mage_rope_cos");
++        ggml_set_name(mage_rope_sin, "mage_rope_sin");
++        ggml_set_input(mage_rope_cos);
++        ggml_set_input(mage_rope_sin);
++    } else {
++        positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, num_position_ids);
++        ggml_set_name(positions, "positions");
++        ggml_set_input(positions);
++    }
+ 
+     // pre-layernorm
+     if (model.pre_ln_w) {
+@@ -100,13 +125,42 @@ ggml_cgraph * clip_graph_qwen3vl::build() {
+             cb(Kcur, "Kcur", il);
+             cb(Vcur, "Vcur", il);
+ 
+-            // apply M-RoPE
+-            Qcur = ggml_rope_multi(
+-                ctx0, Qcur, positions, nullptr,
+-                d_head/2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+-            Kcur = ggml_rope_multi(
+-                ctx0, Kcur, positions, nullptr,
+-                d_head/2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
++            auto to_split_half = [&](ggml_tensor * x) {
++                x = ggml_cont(ctx0, x);
++                x = ggml_reshape_4d(ctx0, x, 2, d_head/2, n_head, n_pos);
++                x = ggml_permute(ctx0, x, 1, 0, 2, 3);
++                return ggml_cont_3d(ctx0, x, d_head, n_head, n_pos);
++            };
++            auto from_split_half = [&](ggml_tensor * x) {
++                x = ggml_reshape_4d(ctx0, x, d_head/2, 2, n_head, n_pos);
++                x = ggml_permute(ctx0, x, 1, 0, 2, 3);
++                return ggml_cont_3d(ctx0, x, d_head, n_head, n_pos);
++            };
++            if (is_mage) {
++                auto apply_mage_rope = [&](ggml_tensor * x) {
++                    ggml_tensor * rope_cos = ggml_reshape_3d(ctx0, mage_rope_cos, d_head, 1, n_pos);
++                    ggml_tensor * rope_sin = ggml_reshape_3d(ctx0, mage_rope_sin, d_head, 1, n_pos);
++                    ggml_tensor * split = to_split_half(x);
++                    const size_t half_bytes = ggml_row_size(split->type, d_head/2);
++                    ggml_tensor * even = ggml_view_3d(ctx0, split, d_head/2, n_head, n_pos,
++                                                     split->nb[1], split->nb[2], 0);
++                    ggml_tensor * odd  = ggml_view_3d(ctx0, split, d_head/2, n_head, n_pos,
++                                                     split->nb[1], split->nb[2], half_bytes);
++                    ggml_tensor * rotated = ggml_concat(ctx0, ggml_neg(ctx0, odd), even, 0);
++                    rotated = from_split_half(rotated);
++                    return ggml_add(ctx0, ggml_mul(ctx0, x, rope_cos),
++                                          ggml_mul(ctx0, rotated, rope_sin));
++                };
++                Qcur = apply_mage_rope(Qcur);
++                Kcur = apply_mage_rope(Kcur);
++            } else {
++                Qcur = ggml_rope_multi(
++                    ctx0, Qcur, positions, nullptr,
++                    d_head/2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
++                Kcur = ggml_rope_multi(
++                    ctx0, Kcur, positions, nullptr,
++                    d_head/2, mrope_sections, GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
++            }
+ 
+             cb(Qcur, "Qcur_rope", il);
+             cb(Kcur, "Kcur_rope", il);
+diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+index d77c93966..6b706041f 100644
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -14,6 +14,9 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cmath>
++#include <cstring>
++#include <stdexcept>
+ #include <vector>
+ 
+ //#define MTMD_AUDIO_DEBUG
+@@ -368,6 +371,75 @@ static std::string fnv_hash(const uint8_t * data, size_t len) {
+     return std::to_string(hash);
+ }
+ 
++static mtmd_bitmap * mage_codec_bundle_from_buf(const unsigned char * buf, size_t len) {
++    static const unsigned char magic[8] = {'M','A','G','E','C','V','1','\0'};
++    if (len < 24 || std::memcmp(buf, magic, sizeof(magic)) != 0) {
++        return nullptr;
++    }
++    size_t off = sizeof(magic);
++    auto read_u32 = [&]() -> uint32_t {
++        if (off + 4 > len) throw std::runtime_error("truncated Mage codec bundle");
++        uint32_t v = (uint32_t)buf[off] | ((uint32_t)buf[off+1] << 8) |
++            ((uint32_t)buf[off+2] << 16) | ((uint32_t)buf[off+3] << 24);
++        off += 4;
++        return v;
++    };
++    auto read_f32 = [&]() -> float {
++        uint32_t bits = read_u32();
++        float v;
++        std::memcpy(&v, &bits, sizeof(v));
++        return v;
++    };
++
++    const float fps = read_f32();
++    const uint32_t n_canvases = read_u32();
++    const uint32_t n_positions = read_u32();
++    const uint32_t reserved = read_u32();
++    (void) reserved;
++    if (!std::isfinite(fps) || !(fps > 0.0f) || n_canvases == 0 || n_canvases > 1024 ||
++            n_positions == 0 || n_positions > 16 * 1024 * 1024) {
++        throw std::runtime_error("invalid Mage codec bundle header");
++    }
++    if (n_canvases % 4 != 0 || n_positions % n_canvases != 0 || n_positions % 4 != 0) {
++        throw std::runtime_error("Mage codec canvas/position counts are not aligned");
++    }
++    if ((uint64_t)n_positions * 3 * 4 > len - off) {
++        throw std::runtime_error("Mage codec positions exceed bundle size");
++    }
++    std::vector<int32_t> positions((size_t)n_positions * 3);
++    for (auto & value : positions) {
++        value = (int32_t) read_u32();
++    }
++
++    mtmd::bitmaps canvases;
++    canvases.entries.reserve(n_canvases);
++    for (uint32_t i = 0; i < n_canvases; ++i) {
++        const uint32_t jpeg_len = read_u32();
++        if (jpeg_len == 0 || jpeg_len > len - off) {
++            throw std::runtime_error("invalid canvas length in Mage codec bundle");
++        }
++        int nx, ny, nc;
++        auto * rgb = stbi_load_from_memory(buf + off, jpeg_len, &nx, &ny, &nc, 3);
++        if (!rgb) {
++            throw std::runtime_error("failed to decode Mage codec canvas");
++        }
++        if (nx <= 0 || ny <= 0 || nx % 32 != 0 || ny % 32 != 0 ||
++                (uint64_t) nx * (uint64_t) ny > 16 * 1024 * 1024) {
++            stbi_image_free(rgb);
++            throw std::runtime_error("invalid Mage codec canvas dimensions");
++        }
++        canvases.entries.emplace_back(mtmd_bitmap_init((uint32_t)nx, (uint32_t)ny, rgb));
++        stbi_image_free(rgb);
++        off += jpeg_len;
++    }
++    if (off != len) {
++        throw std::runtime_error("trailing bytes in Mage codec bundle");
++    }
++    auto ptrs = canvases.c_ptr();
++    return mtmd_bitmap_init_mage_codec(
++        ptrs.size(), ptrs.data(), n_positions, positions.data(), fps);
++}
++
+ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx, const unsigned char * buf, size_t len, bool placeholder) {
+     // calculate the hash if needed
+     std::string id;
+@@ -377,6 +449,24 @@ mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_from_buf(mtmd_context * ctx,
+         id = fnv_hash(buf, len);
+     }
+ 
++    if (len >= 8 && std::memcmp(buf, "MAGECV1\0", 8) == 0) {
++        if (placeholder) {
++            LOG_ERR("Mage codec bundle placeholders are not supported\n");
++            return {nullptr, nullptr};
++        }
++        try {
++            result = mage_codec_bundle_from_buf(buf, len);
++        } catch (const std::exception & e) {
++            LOG_ERR("Invalid Mage codec bundle: %s\n", e.what());
++            return {nullptr, nullptr};
++        }
++        if (!result) {
++            return {nullptr, nullptr};
++        }
++        mtmd_bitmap_set_id(result, id.c_str());
++        return {result, nullptr};
++    }
++
+     if (audio_helpers::is_audio_file((const char *)buf, len)) {
+         std::vector<float> pcmf32;
+         const int sample_rate = mtmd_get_audio_sample_rate(ctx);
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 6ef4a9d3a..2d9ead8c4 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -26,7 +27,7 @@
+ #include <vector>
+ 
+ // remember to bump this if the serialization format changes
+-#define MTMD_SERIALIZATION_VERSION 1
++#define MTMD_SERIALIZATION_VERSION 3
+ 
+ struct mtmd_serialization {
+     // note: using 64-bit here for future-proofing
+@@ -122,6 +123,10 @@ void clip_image_f32_batch::serialize(mtmd_serialization & ser) const {
+     for (const auto & entry : entries) {
+         entry.serialize(ser);
+     }
++    ser.write<uint64_t>(patch_positions.size());
++    for (int32_t value : patch_positions) {
++        ser.write(value);
++    }
+ }
+ void clip_image_f32_batch::deserialize(mtmd_serialization & ser) {
+     is_audio = ser.read<bool>();
+@@ -137,6 +142,14 @@ void clip_image_f32_batch::deserialize(mtmd_serialization & ser) {
+         entry.deserialize(ser);
+         entries.push_back(std::move(entry));
+     }
++    uint64_t n_positions = ser.read<uint64_t>();
++    if (n_positions > (ser.data.size() - ser.read_pos) / sizeof(int32_t)) {
++        throw std::runtime_error("patch position length exceeds buffer size");
++    }
++    patch_positions.resize(n_positions);
++    for (uint64_t i = 0; i < n_positions; ++i) {
++        patch_positions[i] = ser.read<int32_t>();
++    }
+ }
+ 
+ // for still image data, layout is RGBRGBRGB...
+@@ -149,6 +162,10 @@ struct mtmd_bitmap {
+     uint32_t ny = 0;
+     std::string id; // optional user-defined id, for ex: can be set to image hash, useful for KV cache tracking
+     bool is_audio = false; // true if the bitmap is audio
++    bool is_mage_codec = false;
++    float mage_codec_fps = 0.0f;
++    std::vector<std::unique_ptr<mtmd_bitmap>> mage_codec_canvases;
++    std::vector<int32_t> mage_codec_patch_positions;
+ 
+     // lazy-loaded bitmap
+     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
+@@ -186,7 +203,8 @@ struct mtmd_bitmap {
+ 
+     bool can_merge_with(const mtmd_bitmap & other) const {
+         // [QWEN_VIDEO] can (temporal) merge if both are images with same size
+-        return !is_audio && !other.is_audio && nx == other.nx && ny == other.ny;
++        return !is_mage_codec && !other.is_mage_codec &&
++            !is_audio && !other.is_audio && nx == other.nx && ny == other.ny;
+     }
+ 
+   private:
+@@ -207,7 +225,19 @@ struct mtmd_image_tokens {
+     mtmd_pos_type pos = MTMD_POS_TYPE_NORMAL;
+     uint32_t image_idx = 0; // 0-based position of this image among image chunks in the prompt(used by pos == MTMD_POS_TYPE_HUNYUANVL)
+     uint32_t n_temporal_merge = 1; // for qwen-vl style temporal merge
++    // Mage codec-native groups are encoded once, then exposed as multiple
++    // timestamp-delimited slices in the decoder prompt. Only the owner slice
++    // carries batch_f32; all slices share codec_group_id.
++    std::string codec_group_id;
++    uint32_t codec_slice_offset = 0;
++    uint32_t codec_slice_tokens = 0;
++    uint32_t codec_total_tokens = 0;
++    int32_t codec_timestamp_frame = -1;
++    float codec_fps = 0.0f;
+     uint32_t n_tokens() const {
++        if (!codec_group_id.empty()) {
++            return codec_slice_tokens;
++        }
+         if (pos == MTMD_POS_TYPE_HUNYUANVL) {
+             // [BOI] [row0 tokens + newline] ... [row(ny-1) tokens + newline] [EOI]
+             return (nx + 1) * ny + 2;
+@@ -229,6 +259,9 @@ struct mtmd_image_tokens {
+ 
+     // true if one of entries in batch_f32 is a placeholder
+     bool is_placeholder() const {
++        if (!codec_group_id.empty() && batch_f32.entries.empty()) {
++            return false;
++        }
+         for (const auto & entry : batch_f32.entries) {
+             if (entry.is_placeholder()) {
+                 return true;
+@@ -238,6 +271,9 @@ struct mtmd_image_tokens {
+     }
+ 
+     bool can_batch_with(const mtmd_image_tokens & other) {
++        if (!codec_group_id.empty() || !other.codec_group_id.empty()) {
++            return !codec_group_id.empty() && codec_group_id == other.codec_group_id;
++        }
+         return nx == other.nx && ny == other.ny && pos == other.pos;
+     }
+ 
+@@ -248,6 +284,12 @@ struct mtmd_image_tokens {
+             pos,
+             image_idx,
+             n_temporal_merge,
++            codec_group_id,
++            codec_slice_offset,
++            codec_slice_tokens,
++            codec_total_tokens,
++            codec_timestamp_frame,
++            codec_fps,
+             batch_f32.clone(),
+             id
+         };
+@@ -260,6 +302,12 @@ struct mtmd_image_tokens {
+         ser.write((uint32_t)pos);
+         ser.write(image_idx);
+         ser.write(n_temporal_merge);
++        ser.write(codec_group_id);
++        ser.write(codec_slice_offset);
++        ser.write(codec_slice_tokens);
++        ser.write(codec_total_tokens);
++        ser.write(codec_timestamp_frame);
++        ser.write(codec_fps);
+         ser.write(id);
+         batch_f32.serialize(ser);
+     }
+@@ -273,6 +321,12 @@ struct mtmd_image_tokens {
+         pos = (mtmd_pos_type)pos_raw;
+         image_idx = ser.read<uint32_t>();
+         n_temporal_merge = ser.read<uint32_t>();
++        codec_group_id = ser.read<std::string>();
++        codec_slice_offset = ser.read<uint32_t>();
++        codec_slice_tokens = ser.read<uint32_t>();
++        codec_total_tokens = ser.read<uint32_t>();
++        codec_timestamp_frame = ser.read<int32_t>();
++        codec_fps = ser.read<float>();
+         id = ser.read<std::string>();
+         batch_f32.deserialize(ser);
+     }
+@@ -685,6 +739,7 @@ struct mtmd_context {
+             case PROJECTOR_TYPE_QWEN2VL:
+             case PROJECTOR_TYPE_QWEN25VL:
+             case PROJECTOR_TYPE_QWEN3VL:
++            case PROJECTOR_TYPE_MAGEVL:
+             case PROJECTOR_TYPE_MIMOVL:
+                 {
+                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
+@@ -1178,29 +1233,25 @@ struct mtmd_tokenizer {
+         int n_merge_frames = 1;
+         if (ctx->ctx_v) {
+             n_merge_frames = clip_model_n_temporal_merge(ctx->ctx_v);
+-            GGML_ASSERT(n_merge_frames <= 2 && "we only support merging maximum 2 images for now; open an issue if this model supports merging more");
++            GGML_ASSERT(n_merge_frames > 0);
+         }
+ 
+-        // Build merged_bitmaps: each entry is a group of 1 or 2 bitmaps.
+-        // For consecutive mergeable bitmap parts, merge them and collapse the second part out of this->parts.
++        // Build merged_bitmaps from consecutive compatible frames.
+         std::vector<std::vector<const mtmd_bitmap *>> merged_bitmaps;
+         if (n_merge_frames > 1) {
+             for (size_t i = 0; i < parts.size(); ++i) {
+                 if (parts[i].bitmap == nullptr) {
+                     continue;
+                 }
+-                if (i + 1 < parts.size() && parts[i + 1].bitmap != nullptr) {
+-                    const mtmd_bitmap * bm_a = parts[i].bitmap;
+-                    const mtmd_bitmap * bm_b = parts[i + 1].bitmap;
+-                    if (bm_a->can_merge_with(*bm_b)) {
+-                        LOG_DBG("%s: merging 2 frames at part index %zu and %zu\n", __func__, i, i + 1);
+-                        merged_bitmaps.push_back({bm_a, bm_b});
+-                        parts.erase(parts.begin() + i + 1); // collapse the second bitmap part
+-                        continue;
+-                    }
++                std::vector<const mtmd_bitmap *> group = {parts[i].bitmap};
++                while ((int)group.size() < n_merge_frames && i + 1 < parts.size()
++                        && parts[i + 1].bitmap != nullptr
++                        && group.front()->can_merge_with(*parts[i + 1].bitmap)) {
++                    group.push_back(parts[i + 1].bitmap);
++                    parts.erase(parts.begin() + i + 1);
+                 }
+-                LOG_DBG("%s: no merging for part index %zu\n", __func__, i);
+-                merged_bitmaps.push_back({parts[i].bitmap});
++                LOG_DBG("%s: merged %zu frame(s) at part index %zu\n", __func__, group.size(), i);
++                merged_bitmaps.push_back(std::move(group));
+             }
+         } else {
+             for (const auto & p : parts) {
+@@ -1294,9 +1345,157 @@ struct mtmd_tokenizer {
+         }
+     }
+ 
++    int32_t add_mage_codec(const mtmd_bitmap & bundle) {
++        const size_t entry_start = cur.entries.size();
++        if (!ctx->ctx_v || ctx->proj_type_v() != PROJECTOR_TYPE_MAGEVL) {
++            LOG_ERR("%s: Mage codec bundle requires a Mage-VL vision projector\n", __func__);
++            return 2;
++        }
++        const size_t n_canvases = bundle.mage_codec_canvases.size();
++        const auto & src_pos = bundle.mage_codec_patch_positions;
++        if (n_canvases == 0 || src_pos.empty() || src_pos.size() % 3 != 0 || bundle.mage_codec_fps <= 0) {
++            LOG_ERR("%s: invalid Mage codec bundle\n", __func__);
++            return 2;
++        }
++        const size_t n_raw_positions = src_pos.size() / 3;
++        if (n_raw_positions % n_canvases != 0 || n_raw_positions % 4 != 0) {
++            LOG_ERR("%s: patch positions do not align with canvases/2x2 merge\n", __func__);
++            return 2;
++        }
++
++        const size_t patches_per_canvas = n_raw_positions / n_canvases;
++        constexpr size_t canvases_per_window = 4;
++        if (n_canvases % canvases_per_window != 0) {
++            LOG_ERR("%s: canvas count must be divisible by four\n", __func__);
++            return 2;
++        }
++
++        struct codec_window {
++            clip_image_f32_batch batch;
++            uint32_t n_tokens = 0;
++            bool owner_emitted = false;
++            std::string id;
++        };
++        std::vector<codec_window> windows(n_canvases / canvases_per_window);
++
++        for (size_t i = 0; i < n_canvases; ++i) {
++            const auto & bmp = *bundle.mage_codec_canvases[i];
++            clip_image_u8 img_u8;
++            img_u8.set_size({(int) bmp.nx, (int) bmp.ny}, false);
++            img_u8.cpy_buf(bmp.get_ro_buf());
++            auto preproc = ctx->image_preproc->preprocess(img_u8);
++            if (preproc.entries.size() != 1) {
++                LOG_ERR("%s: each codec canvas must produce exactly one preprocessed image\n", __func__);
++                return 2;
++            }
++            const auto & entry = preproc.entries[0];
++            const auto * hp = clip_get_hparams(ctx->ctx_v);
++            const size_t actual_patches =
++                (size_t)(entry.nx() / hp->patch_size) * (size_t)(entry.ny() / hp->patch_size);
++            if (actual_patches != patches_per_canvas) {
++                LOG_ERR("%s: canvas patch count mismatch: expected %zu, got %zu\n",
++                        __func__, patches_per_canvas, actual_patches);
++                return 2;
++            }
++            windows[i / canvases_per_window].batch.entries.push_back(std::move(preproc.entries[0]));
++        }
++
++        const size_t raw_per_window = patches_per_canvas * canvases_per_window;
++        const size_t tokens_per_window = raw_per_window / 4;
++        for (size_t w = 0; w < windows.size(); ++w) {
++            auto & window = windows[w];
++            window.n_tokens = (uint32_t) tokens_per_window;
++            window.id = bundle.id + ":codec:" + std::to_string(w);
++            const auto begin = src_pos.begin() + (ptrdiff_t)(w * raw_per_window * 3);
++            const auto end = begin + (ptrdiff_t)(raw_per_window * 3);
++            window.batch.patch_positions.assign(begin, end);
++        }
++
++        const size_t total_tokens = n_raw_positions / 4;
++        size_t token = 0;
++        size_t timestamp_count = 0;
++        size_t timestamp_text_tokens = 0;
++        size_t wrapper_text_tokens = 0;
++        while (token < total_tokens) {
++            const int32_t timestamp_frame = src_pos[token * 4 * 3];
++            size_t run_end = token + 1;
++            while (run_end < total_tokens && src_pos[run_end * 4 * 3] == timestamp_frame) {
++                ++run_end;
++            }
++            auto timestamp_text = string_format("<%.1f seconds>", timestamp_frame / bundle.mage_codec_fps);
++            ++timestamp_count;
++            // This local string_format implementation retains snprintf's NUL.
++            // Feeding it to the tokenizer would add one bogus token per timestamp.
++            if (!timestamp_text.empty() && timestamp_text.back() == '\0') {
++                timestamp_text.pop_back();
++            }
++            timestamp_text_tokens += mtmd_tokenize_text_internal(
++                vocab, timestamp_text, false, false).size();
++            add_text(timestamp_text, false);
++            if (!ctx->img_beg.empty()) {
++                wrapper_text_tokens += mtmd_tokenize_text_internal(vocab, ctx->img_beg, false, true).size();
++                add_text(ctx->img_beg, true);
++            }
++
++            size_t cursor = token;
++            while (cursor < run_end) {
++                const size_t w = cursor / tokens_per_window;
++                const size_t within = cursor % tokens_per_window;
++                const size_t take = std::min(run_end - cursor, tokens_per_window - within);
++                auto & window = windows[w];
++
++                auto image_tokens = std::make_unique<mtmd_image_tokens>();
++                image_tokens->nx = (uint32_t) take;
++                image_tokens->ny = 1;
++                image_tokens->pos = ctx->pos_type;
++                image_tokens->codec_group_id = window.id;
++                image_tokens->codec_slice_offset = (uint32_t) within;
++                image_tokens->codec_slice_tokens = (uint32_t) take;
++                image_tokens->codec_total_tokens = window.n_tokens;
++                image_tokens->codec_timestamp_frame = timestamp_frame;
++                image_tokens->codec_fps = bundle.mage_codec_fps;
++                image_tokens->id = window.id;
++                if (!window.owner_emitted) {
++                    image_tokens->batch_f32 = std::move(window.batch);
++                    window.owner_emitted = true;
++                }
++                mtmd_input_chunk chunk{
++                    MTMD_INPUT_CHUNK_TYPE_IMAGE, {}, std::move(image_tokens), nullptr,
++                };
++                cur.entries.emplace_back(std::move(chunk));
++                cursor += take;
++            }
++
++            if (!ctx->img_end.empty()) {
++                wrapper_text_tokens += mtmd_tokenize_text_internal(vocab, ctx->img_end, false, true).size();
++                add_text(ctx->img_end, true);
++            }
++            wrapper_text_tokens += mtmd_tokenize_text_internal(vocab, "\n", false, false).size();
++            add_text("\n", false);
++            token = run_end;
++        }
++        size_t text_tokens_added = 0;
++        size_t image_tokens_added = 0;
++        for (size_t i = entry_start; i < cur.entries.size(); ++i) {
++            if (cur.entries[i].type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
++                text_tokens_added += cur.entries[i].tokens_text.size();
++            } else if (cur.entries[i].type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
++                image_tokens_added += cur.entries[i].tokens_image->n_tokens();
++            }
++        }
++        LOG_INF("%s: codec-native canvases=%zu timestamps=%zu text_tokens=%zu image_tokens=%zu timestamp_tokens=%zu wrapper_tokens=%zu\n",
++                __func__, n_canvases, timestamp_count,
++                text_tokens_added, image_tokens_added, timestamp_text_tokens, wrapper_text_tokens);
++        return 0;
++    }
++
+     int32_t add_media(std::vector<const mtmd_bitmap *> & bitmaps) {
+         GGML_ASSERT(!bitmaps.empty());
+ 
++        if (bitmaps.size() == 1 && bitmaps[0]->is_mage_codec) {
++            return add_mage_codec(*bitmaps[0]);
++        }
++
+         // note: only one type of media is supported per call, caller should enforce this
+         const bool is_vision = !bitmaps[0]->is_audio;
+ 
+@@ -1702,7 +1901,9 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
+     }
+ 
+     int n_embd_out = ctx->n_embd_out();
+-    auto n_tokens_out = image_tokens->n_tokens();
++    auto n_tokens_out = image_tokens->codec_total_tokens > 0
++        ? image_tokens->codec_total_tokens
++        : image_tokens->n_tokens();
+     out_embd.resize((size_t)n_embd_out * n_tokens_out);
+ 
+     if (image_tokens->is_placeholder()) {
+@@ -1934,6 +2135,17 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
+         return 0;
+     }
+ 
++    // Codec-native timestamp slices are views into one owner batch. They must
++    // coexist in mtmd_batch even though the projector does not support generic
++    // batching; no additional images are appended or encoded for these views.
++    const auto * first_image = batch->entries[0]->tokens_image.get();
++    const auto * next_image = chunk->tokens_image.get();
++    if (first_image && next_image && !first_image->codec_group_id.empty() &&
++            first_image->codec_group_id == next_image->codec_group_id) {
++        batch->entries.push_back(chunk);
++        return 0;
++    }
++
+     if (!clip_support_batch(ctx)) {
+         // if no batching support, batch can only have one single chunk
+         return 2; // "batch too large" error code
+@@ -1969,11 +2181,16 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
+     mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
+     if (batch_chunk->tokens_image) {
+         auto & b0_f32 = batch_chunk->tokens_image->batch_f32;
++        const bool is_codec_group = !batch_chunk->tokens_image->codec_group_id.empty();
+         // copy all entries from other chunks into the first chunk's batch_f32
+         // note: skip first entry because it's already in batch_chunk
+         for (size_t ic = 1; ic < batch->entries.size(); ic++) {
+             auto & chunk = batch->entries[ic];
+             GGML_ASSERT(chunk->tokens_image);
++            if (is_codec_group) {
++                GGML_ASSERT(chunk->tokens_image->codec_group_id == batch_chunk->tokens_image->codec_group_id);
++                continue; // the owner already carries the complete visual batch
++            }
+             auto b1_f32 = chunk->tokens_image->batch_f32.clone();
+             for (size_t i = 0; i < b1_f32.entries.size(); i++) {
+                 b0_f32.entries.push_back(std::move(b1_f32.entries[i]));
+@@ -2024,6 +2241,9 @@ float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk *
+     for (const auto * c : batch->entries) {
+         size_t offset_prev = offset;
+         size_t n_tokens = mtmd_input_chunk_get_n_tokens(c);
++        if (c->tokens_image && !c->tokens_image->codec_group_id.empty()) {
++            GGML_ASSERT(offset_prev == c->tokens_image->codec_slice_offset * n_embd);
++        }
+         offset += n_tokens * n_embd;
+         GGML_ASSERT(offset_prev <  batch->output_embd.size());
+         GGML_ASSERT(offset      <= batch->output_embd.size());
+@@ -2095,6 +2315,37 @@ mtmd_bitmap * mtmd_bitmap_init_from_audio(size_t n_samples,
+     return bitmap;
+ }
+ 
++mtmd_bitmap * mtmd_bitmap_init_mage_codec(
++        size_t n_canvases,
++        const mtmd_bitmap ** canvases,
++        size_t n_patch_positions,
++        const int32_t * patch_positions,
++        float fps) {
++    if (n_canvases == 0 || canvases == nullptr || n_canvases % 4 != 0 ||
++            n_patch_positions == 0 || n_patch_positions % n_canvases != 0 ||
++            n_patch_positions % 4 != 0 || patch_positions == nullptr ||
++            !std::isfinite(fps) || fps <= 0.0f || n_patch_positions > SIZE_MAX / 3) {
++        return nullptr;
++    }
++    auto * bundle = new mtmd_bitmap(nullptr, 0, 0);
++    bundle->is_mage_codec = true;
++    bundle->mage_codec_fps = fps;
++    bundle->mage_codec_patch_positions.assign(
++        patch_positions, patch_positions + n_patch_positions * 3);
++    bundle->mage_codec_canvases.reserve(n_canvases);
++    for (size_t i = 0; i < n_canvases; ++i) {
++        const auto * src = canvases[i];
++        if (src == nullptr || src->is_audio || src->is_mage_codec || src->is_placeholder()) {
++            delete bundle;
++            return nullptr;
++        }
++        auto copy = std::make_unique<mtmd_bitmap>(src->get_ro_buf().data(), src->nx, src->ny);
++        copy->id = src->id;
++        bundle->mage_codec_canvases.push_back(std::move(copy));
++    }
++    return bundle;
++}
++
+ uint32_t mtmd_bitmap_get_nx(const mtmd_bitmap * bitmap) {
+     return bitmap->nx;
+ }
+@@ -2121,6 +2372,10 @@ bool mtmd_bitmap_is_audio(const mtmd_bitmap * bitmap) {
+     return bitmap->is_audio;
+ }
+ 
++bool mtmd_bitmap_is_mage_codec(const mtmd_bitmap * bitmap) {
++    return bitmap->is_mage_codec;
++}
++
+ const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap) {
+     return bitmap->id.c_str();
+ }
+@@ -2229,6 +2484,24 @@ const char * mtmd_input_chunk_get_id(const mtmd_input_chunk * chunk) {
+     return nullptr;
+ }
+ 
++bool mtmd_input_chunk_get_mage_timestamp_frame(const mtmd_input_chunk * chunk, int32_t * frame) {
++    if (!chunk || !frame || !chunk->tokens_image || chunk->tokens_image->codec_group_id.empty() ||
++            chunk->tokens_image->codec_timestamp_frame < 0) {
++        return false;
++    }
++    *frame = chunk->tokens_image->codec_timestamp_frame;
++    return true;
++}
++
++bool mtmd_input_chunk_get_mage_timestamp_seconds(const mtmd_input_chunk * chunk, double * seconds) {
++    if (!chunk || !seconds || !chunk->tokens_image || chunk->tokens_image->codec_group_id.empty() ||
++            chunk->tokens_image->codec_timestamp_frame < 0 || chunk->tokens_image->codec_fps <= 0.0f) {
++        return false;
++    }
++    *seconds = chunk->tokens_image->codec_timestamp_frame / (double) chunk->tokens_image->codec_fps;
++    return true;
++}
++
+ mtmd_input_chunk * mtmd_input_chunk_copy(const mtmd_input_chunk * chunk) {
+     mtmd_input_chunk * copy = new mtmd_input_chunk{
+         chunk->type,
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index e5063d114..4485cd892 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -165,11 +165,20 @@ MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
+ //     note: passing a placeholder bitmap to mtmd_encode() will return an error
+ MTMD_API mtmd_bitmap *         mtmd_bitmap_init           (uint32_t nx, uint32_t ny, const unsigned char * data);
+ MTMD_API mtmd_bitmap *         mtmd_bitmap_init_from_audio(size_t n_samples,         const float         * data);
++// Construct a Mage codec-native bundle from already-decoded RGB canvases.
++// patch_positions is flattened [t,h,w], in processor block order.
++MTMD_API mtmd_bitmap * mtmd_bitmap_init_mage_codec(
++        size_t n_canvases,
++        const mtmd_bitmap ** canvases,
++        size_t n_patch_positions,
++        const int32_t * patch_positions,
++        float fps);
+ MTMD_API uint32_t              mtmd_bitmap_get_nx     (const mtmd_bitmap * bitmap);
+ MTMD_API uint32_t              mtmd_bitmap_get_ny     (const mtmd_bitmap * bitmap);
+ MTMD_API const unsigned char * mtmd_bitmap_get_data   (const mtmd_bitmap * bitmap);
+ MTMD_API size_t                mtmd_bitmap_get_n_bytes(const mtmd_bitmap * bitmap);
+ MTMD_API bool                  mtmd_bitmap_is_audio   (const mtmd_bitmap * bitmap);
++MTMD_API bool                  mtmd_bitmap_is_mage_codec(const mtmd_bitmap * bitmap);
+ MTMD_API void                  mtmd_bitmap_free       (mtmd_bitmap * bitmap);
+ // bitmap ID is optional, but useful for KV cache tracking
+ // these getters/setters are dedicated functions, so you can for example calculate the hash of the image based on mtmd_bitmap_get_data()
+@@ -226,6 +235,10 @@ MTMD_API size_t                     mtmd_input_chunk_get_n_tokens    (const mtmd
+ MTMD_API const char *               mtmd_input_chunk_get_id          (const mtmd_input_chunk * chunk);
+ // number of temporal positions (equals to max(t,h,w) for M-RoPE; equals to n_tokens otherwise)
+ MTMD_API llama_pos                  mtmd_input_chunk_get_n_pos       (const mtmd_input_chunk * chunk);
++// For Mage codec slices, return the source-video frame represented by this
++// slice. False means this is not a timestamped Mage codec chunk.
++MTMD_API bool mtmd_input_chunk_get_mage_timestamp_frame(const mtmd_input_chunk * chunk, int32_t * frame);
++MTMD_API bool mtmd_input_chunk_get_mage_timestamp_seconds(const mtmd_input_chunk * chunk, double * seconds);
+ 
+ // in case you want to use custom logic to handle the chunk (i.e. KV cache management)
+ // you can move the chunk ownership to your own code by copying it
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 38d2e5c7a..eae878845 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -73,7 +73,7 @@ struct server_batch {
+     struct token {
+         int32_t id_slot;
+         llama_token token;
+-        llama_pos pos;
++        std::array<llama_pos, 4> pos;
+         bool output;
+     };
+     std::vector<token> tokens;
+@@ -85,8 +85,12 @@ struct server_batch {
+ 
+     // in embd mode, we temporarily swap out the tokens arr and restore it on clear()
+     bool has_embd = false;
++    bool has_token_ids = false;
+     llama_token * tokens_ptr = nullptr;
++    llama_pos * positions_ptr = nullptr;
+     std::vector<float> embd;
++    std::vector<llama_pos> positions;
++    mutable std::vector<llama_pos> view_positions;
+ 
+     float  alora_scale       = -1.0f;
+     size_t alora_disabled_id = 0;
+@@ -107,43 +111,62 @@ struct server_batch {
+         this->n_embd = n_embd;
+         batch = llama_batch_init(n_tokens_alloc, 0, 1);
+         tokens_ptr = batch.token;
++        positions_ptr = batch.pos;
+         tokens.reserve(n_tokens_alloc);
+     }
+ 
+     bool add(int32_t id_slot, llama_token token, llama_pos pos, bool output) {
+-        GGML_ASSERT(!has_embd); // cannot mix tokens + embd in same batch
+         GGML_ASSERT(batch.pos != nullptr);
+         if ((int32_t)tokens.size() >= n_tokens_alloc) {
+             return false;
+         }
+-        tokens.push_back({ id_slot, token, pos, output });
++        tokens.push_back({ id_slot, token, {pos, pos, pos, pos}, output });
++        has_token_ids = true;
++        if (has_embd) {
++            embd.resize((size_t) tokens.size() * n_embd, 0.0f);
++        }
+         return true;
+     }
+ 
+-    bool add(int32_t id_slot, const std::vector<float> & embd_in, llama_pos pos, bool output) {
++    bool add(int32_t id_slot, const float * embd_in, const mtmd_decoder_pos & pos, bool output) {
+         GGML_ASSERT(batch.pos != nullptr);
+         if ((int32_t)tokens.size() >= n_tokens_alloc) {
+             return false;
+         }
+-        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, pos, output });
++        if (!has_embd) {
++            embd.resize((size_t) tokens.size() * n_embd, 0.0f);
++        }
++        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL,
++                           {(llama_pos) pos.t, (llama_pos) pos.x, (llama_pos) pos.y, (llama_pos) pos.z}, output });
+         has_embd = true;
+-        embd.insert(embd.end(), embd_in.begin(), embd_in.end());
++        embd.insert(embd.end(), embd_in, embd_in + n_embd);
+         return true;
+     }
+ 
++    bool add(int32_t id_slot, const std::vector<float> & embd_in, llama_pos pos, bool output) {
++        GGML_ASSERT((int32_t) embd_in.size() == n_embd);
++        const mtmd_decoder_pos mpos{(uint32_t) pos, (uint32_t) pos, (uint32_t) pos, (uint32_t) pos};
++        return add(id_slot, embd_in.data(), mpos, output);
++    }
++
+     void clear() {
+         tokens.clear();
+         embd.clear();
++        positions.clear();
++        view_positions.clear();
+         common_batch_clear(batch);
+         slot_batched      = nullptr;
+         alora_scale       = -1.0f;
+         alora_disabled_id = 0;
+         batch_rendered    = false;
+         has_embd          = false;
+-        if (batch.token == nullptr) {
+-            batch.token = tokens_ptr;
+-            batch.embd  = nullptr;
+-        }
++        has_token_ids     = false;
++        // render() may temporarily point token/embedding/position arrays into
++        // vectors owned by this object. Never let llama_batch_free() free those
++        // borrowed pointers during shutdown.
++        batch.token = tokens_ptr;
++        batch.embd  = nullptr;
++        batch.pos = positions_ptr;
+     }
+ 
+     int32_t size() const {
+@@ -161,11 +184,21 @@ struct server_batch {
+         common_batch_clear(batch);
+         for (int32_t i = 0; i < size(); i++) {
+             const auto & t = tokens[i];
+-            common_batch_add(batch, t.token, t.pos, { t.id_slot }, t.output);
++            common_batch_add(batch, t.token, t.pos[0], { t.id_slot }, t.output);
+         }
+         if (has_embd) {
+-            batch.token = nullptr; // will be restored on clear()
+             batch.embd  = embd.data();
++            if (!has_token_ids) {
++                batch.token = nullptr; // embedding-only legacy path
++            } else {
++                positions.resize((size_t) 4 * size());
++                for (int32_t i = 0; i < size(); ++i) {
++                    for (int j = 0; j < 4; ++j) {
++                        positions[(size_t) j * size() + i] = tokens[i].pos[j];
++                    }
++                }
++                batch.pos = positions.data();
++            }
+         }
+         batch_rendered = true;
+     }
+@@ -179,11 +212,20 @@ struct server_batch {
+         auto * token = batch.token ? batch.token + off          : nullptr;
+         auto * embd  = batch.embd  ? batch.embd  + off * n_embd : nullptr;
+ 
++        llama_pos * pos = batch.pos + off;
++        if (has_embd && has_token_ids) {
++            view_positions.resize((size_t) 4 * n_tokens);
++            for (int j = 0; j < 4; ++j) {
++                std::copy_n(batch.pos + (size_t) j * size() + off, n_tokens,
++                            view_positions.data() + (size_t) j * n_tokens);
++            }
++            pos = view_positions.data();
++        }
+         llama_batch view = {
+             n_tokens,
+             token,
+             embd,
+-            batch.pos      + off,
++            pos,
+             batch.n_seq_id + off,
+             batch.seq_id   + off,
+             batch.logits   + off,
+@@ -731,44 +773,20 @@ struct server_slot {
+         other.init_sampler();
+     }
+ 
+-    // returns 0 on success
+-    // caller need to update prompt.tokens after a successful call to keep track of the processing progress
+-    int process_mtmd_chunk(size_t idx, size_t & n_tokens_out) {
++    // Encode (or retrieve from the current projector batch) without decoding it
++    // through the language model. This permits Mage codec prompts to mix text
++    // token ids and visual embeddings in one larger llama_decode batch.
++    int prepare_mtmd_chunk(size_t idx, float *& embd_out, size_t & n_tokens_out) {
+         GGML_ASSERT(mctx);
+         const auto & input_tokens = task->tokens;
+         const auto & chunk = input_tokens.find_chunk(idx);
+         int32_t res = 0;
+ 
+-        auto try_decode = [&]() -> int32_t {
++        auto try_get = [&]() -> int32_t {
+             if (mbatch) {
+                 float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+                 if (embd) {
+-                    void * cb_data = spec;
+-                    static auto cb = [](llama_batch batch, void * user_data) {
+-                        common_speculative * spec = static_cast<common_speculative *>(user_data);
+-                        if (!common_speculative_process(spec, batch)) {
+-                            return 1;
+-                        }
+-                        return 0;
+-                    };
+-
+-                    llama_pos new_n_past; // unused for now
+-                    res = mtmd_helper_decode_image_chunk(
+-                        mctx,
+-                        ctx_tgt,
+-                        chunk.get(),
+-                        embd,
+-                        prompt.tokens.pos_next(),
+-                        id,
+-                        llama_n_batch(ctx_tgt),
+-                        &new_n_past,
+-                        cb,
+-                        cb_data
+-                    );
+-                    if (res != 0) {
+-                        SLT_ERR(*this, "failed to decode mtmd chunk, idx = %zu, res = %d\n", idx, res);
+-                        return -1;
+-                    }
++                    embd_out = embd;
+                     n_tokens_out = mtmd_input_chunk_get_n_tokens(chunk.get());
+                     return 0; // success
+                 }
+@@ -777,7 +795,7 @@ struct server_slot {
+         };
+ 
+         // if the batch is already exist, try searching & encode
+-        res = try_decode();
++        res = try_get();
+         if (res == 0) {
+             return 0;
+         }
+@@ -810,13 +828,37 @@ struct server_slot {
+         // TODO @ngxson : move this log line to debug when it become more stable
+         SLT_TRC(*this, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
+ 
++        const int64_t t_mtmd_encode_start = ggml_time_us();
+         res = mtmd_batch_encode(mbatch.get());
++        const double t_mtmd_encode_ms = (ggml_time_us() - t_mtmd_encode_start) / 1000.0;
++        SLT_INF(*this, "MAGE_BENCH mtmd_encode_ms=%.3f n_chunks=%d chunk_idx=%zu\n",
++                t_mtmd_encode_ms, n_added, idx);
+         if (res != 0) {
+             SLT_ERR(*this, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
+             return -1;
+         }
+ 
+-        return try_decode();
++        return try_get();
++    }
++
++    // returns 0 on success
++    // caller need to update prompt.tokens after a successful call to keep track of the processing progress
++    int process_mtmd_chunk(size_t idx, size_t & n_tokens_out) {
++        float * embd = nullptr;
++        int32_t res = prepare_mtmd_chunk(idx, embd, n_tokens_out);
++        if (res != 0) {
++            return res;
++        }
++        const auto & chunk = task->tokens.find_chunk(idx);
++        void * cb_data = spec;
++        static auto cb = [](llama_batch batch, void * user_data) {
++            common_speculative * spec = static_cast<common_speculative *>(user_data);
++            return common_speculative_process(spec, batch) ? 0 : 1;
++        };
++        llama_pos new_n_past;
++        return mtmd_helper_decode_image_chunk(
++            mctx, ctx_tgt, chunk.get(), embd, prompt.tokens.pos_next(), id,
++            llama_n_batch(ctx_tgt), &new_n_past, cb, cb_data);
+     }
+ };
+ 
+@@ -3473,7 +3515,16 @@ private:
+                             n_swa > 0);
+ 
+                     bool has_mtmd = false;
++                    const auto & spans = slot.task->params.message_spans;
++                    const auto last_user_pos = spans.last_user_message_pos();
+ 
++                    // Keep alternating media and text spans until the decoder
++                    // batch is full. Codec video prompts contain many small
++                    // canvas chunks separated by timestamp text; stopping at
++                    // every boundary turns an 8k prefill into dozens of tiny
++                    // GPU submissions and severely under-utilizes Vulkan.
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    const size_t fill_start = slot.prompt.n_tokens();
+                     // check if we should process the image
+                     while (true) {
+                         auto cur_token_idx = slot.prompt.n_tokens();
+@@ -3484,30 +3535,60 @@ private:
+                             break;
+                         }
+ 
+-                        // process the image
++                        const auto & chunk = input_tokens.find_chunk(cur_token_idx);
++                        const size_t chunk_tokens = mtmd_input_chunk_get_n_tokens(chunk.get());
++                        if (chunk_tokens > (size_t) n_batch) {
++                            SLT_ERR(slot, "media chunk has %zu decoder tokens, exceeding batch size %d\n",
++                                    chunk_tokens, n_batch);
++                            send_error(slot,
++                                string_format("media chunk (%zu tokens) exceeds decoder batch size (%d); "
++                                              "increase --batch-size or reduce media resolution",
++                                              chunk_tokens, n_batch),
++                                ERROR_TYPE_INVALID_REQUEST);
++                            slot.release();
++                            break;
++                        }
++                        if (batch.size() > 0 && batch.size() + (int32_t) chunk_tokens > n_batch) {
++                            break;
++                        }
++
++                        // Encode media with mtmd, then append its embeddings to
++                        // the same decoder batch as surrounding text tokens.
++                        float * embd = nullptr;
+                         size_t n_tokens_out = 0;
+-                        int32_t res = slot.process_mtmd_chunk(cur_token_idx, n_tokens_out);
++                        int32_t res = slot.prepare_mtmd_chunk(cur_token_idx, embd, n_tokens_out);
+                         if (res != 0) {
+-                            SLT_ERR(slot, "failed to process image, res = %d\n", res);
+-                            send_error(slot, "failed to process image", ERROR_TYPE_SERVER);
++                            SLT_ERR(slot, "failed to prepare image, res = %d\n", res);
++                            send_error(slot, "failed to prepare image", ERROR_TYPE_SERVER);
+                             slot.release();
+                             continue;
+                         }
++                        GGML_ASSERT(n_tokens_out == chunk_tokens);
++
++                        const auto image_tokens = mtmd_input_chunk_get_tokens_image(chunk.get());
++                        if (!image_tokens) {
++                            SLT_ERR(slot, "%s", "mixed decoder batch currently requires image tokens\n");
++                            send_error(slot, "invalid mixed media chunk", ERROR_TYPE_SERVER);
++                            slot.release();
++                            continue;
++                        }
++                        const llama_pos pos0 = slot.prompt.tokens.pos_next();
++                        for (size_t i = 0; i < n_tokens_out; ++i) {
++                            const auto pos = mtmd_image_tokens_get_decoder_pos(image_tokens, pos0, i);
++                            add_ok &= batch.add(slot.id,
++                                embd + i * llama_model_n_embd_inp(model_tgt), pos, false);
++                        }
+ 
+                         slot.n_prompt_tokens_processed += n_tokens_out;
+ 
+                         // add the image chunk to cache
+                         {
+-                            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+                             slot.prompt.tokens.push_back(chunk.get()); // copy
+                         }
+ 
+                         has_mtmd = true;
+                     }
+ 
+-                    const auto & spans = slot.task->params.message_spans;
+-                    const auto last_user_pos = spans.last_user_message_pos();
+-
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                         // get next token to process
+@@ -3567,6 +3648,17 @@ private:
+                         }
+                     }
+ 
++                    // Continue only when the text loop stopped at another
++                    // media chunk. Other stops (checkpoint/alora/capacity/end)
++                    // must retain their original batch boundary semantics.
++                    if ((size_t) slot.prompt.n_tokens() == fill_start ||
++                        slot.prompt.n_tokens() >= slot.task->n_tokens() ||
++                        batch.size() >= n_batch ||
++                        input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL) {
++                        break;
++                    }
++                    }
++
+                     // the number of tokens added to the batch for the current slot
+                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+ 
+-- 
+2.43.0
+

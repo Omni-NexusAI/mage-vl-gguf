@@ -11,20 +11,14 @@ WORKDIR /src
 RUN git clone --filter=blob:none https://github.com/ggml-org/llama.cpp.git \
     && cd llama.cpp \
     && git checkout "${LLAMA_CPP_COMMIT}"
-COPY patches/llama.cpp-mage-runtime.patch /src/
-COPY patches/llama.cpp-mage-prefill.patch /src/
-COPY patches/llama.cpp-mage-hardening.patch /src/
-RUN cd llama.cpp && git apply --check /src/llama.cpp-mage-runtime.patch \
-    && git apply /src/llama.cpp-mage-runtime.patch \
-    && git apply --check /src/llama.cpp-mage-prefill.patch \
-    && git apply /src/llama.cpp-mage-prefill.patch \
-    && git apply --check /src/llama.cpp-mage-hardening.patch \
-    && git apply /src/llama.cpp-mage-hardening.patch
+COPY patches/llama.cpp-mage-native-streammind.patch /src/
+RUN cd llama.cpp && git apply --check /src/llama.cpp-mage-native-streammind.patch \
+    && git apply /src/llama.cpp-mage-native-streammind.patch
 RUN cmake -S llama.cpp -B llama.cpp/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DGGML_NATIVE=OFF \
         -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON \
         -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
-    && cmake --build llama.cpp/build --target llama-server llama-mtmd-cli llama-cli llama-bench llama-quantize
+    && cmake --build llama.cpp/build --target llama-server llama-mtmd-cli llama-streammind-e2e llama-cli llama-bench llama-quantize
 
 FROM ubuntu:${UBUNTU_VERSION}
 ARG DEBIAN_FRONTEND=noninteractive
@@ -38,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=build /src/llama.cpp/build/bin/ /opt/llama/bin/
 COPY gateway/requirements.txt /opt/mage/requirements.txt
 RUN python3 -m pip install --break-system-packages --no-cache-dir -r /opt/mage/requirements.txt
-COPY gateway/mage_gateway.py gateway/frontend.html tools/pack_mage_codec.py /opt/mage/
+COPY gateway/mage_gateway.py gateway/frontend.html tools/pack_mage_codec.py tools/streammind_native.py /opt/mage/
 COPY docker/entrypoint.sh /opt/mage/entrypoint.sh
 RUN chmod 0755 /opt/mage/entrypoint.sh
 ENV PATH=/opt/llama/bin:${PATH} \
