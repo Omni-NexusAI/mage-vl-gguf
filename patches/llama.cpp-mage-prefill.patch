@@ -1,0 +1,47 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3514,7 +3514,16 @@
+                             n_swa > 0);
+ 
+                     bool has_mtmd = false;
++                    const auto & spans = slot.task->params.message_spans;
++                    const auto last_user_pos = spans.last_user_message_pos();
+ 
++                    // Keep alternating media and text spans until the decoder
++                    // batch is full. Codec video prompts contain many small
++                    // canvas chunks separated by timestamp text; stopping at
++                    // every boundary turns an 8k prefill into dozens of tiny
++                    // GPU submissions and severely under-utilizes Vulkan.
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    const size_t fill_start = slot.prompt.n_tokens();
+                     // check if we should process the image
+                     while (true) {
+                         auto cur_token_idx = slot.prompt.n_tokens();
+@@ -3568,9 +3577,6 @@
+                         has_mtmd = true;
+                     }
+ 
+-                    const auto & spans = slot.task->params.message_spans;
+-                    const auto last_user_pos = spans.last_user_message_pos();
+-
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                         // get next token to process
+@@ -3630,6 +3636,17 @@
+                         }
+                     }
+ 
++                    // Continue only when the text loop stopped at another
++                    // media chunk. Other stops (checkpoint/alora/capacity/end)
++                    // must retain their original batch boundary semantics.
++                    if ((size_t) slot.prompt.n_tokens() == fill_start ||
++                        slot.prompt.n_tokens() >= slot.task->n_tokens() ||
++                        batch.size() >= n_batch ||
++                        input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL) {
++                        break;
++                    }
++                    }
++
+                     // the number of tokens added to the batch for the current slot
+                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+ 

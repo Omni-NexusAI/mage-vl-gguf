@@ -9,9 +9,11 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -19,7 +21,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from PIL import Image
 
 
@@ -37,13 +39,97 @@ MAX_PIXELS = int(os.getenv("MAGE_MAX_PIXELS", "150000"))
 SAMPLED_FRAMES = int(os.getenv("MAGE_SAMPLED_FRAMES", "256"))
 PREPROCESS_THREADS = int(os.getenv("MAGE_PREPROCESS_THREADS", "0"))
 MAX_NEW_TOKENS = int(os.getenv("MAGE_MAX_NEW_TOKENS", "256"))
+MAX_PROMPT_CHARS = int(os.getenv("MAGE_MAX_PROMPT_CHARS", "32768"))
 PREPROCESS_CONCURRENCY = int(os.getenv("MAGE_PREPROCESS_CONCURRENCY", "1"))
 CACHE_MAX_BYTES = int(os.getenv("MAGE_CACHE_MAX_GB", "50")) * 1024 * 1024 * 1024
 LLAMA_SERVER = os.getenv("MAGE_LLAMA_SERVER", "llama-server")
 PACKER = os.getenv("MAGE_PACKER", "/opt/mage/pack_mage_codec.py")
+LLAMA_BATCH_SIZE = int(os.getenv("MAGE_BATCH_SIZE", "2048"))
+LLAMA_UBATCH_SIZE = int(os.getenv("MAGE_UBATCH_SIZE", "512"))
+LLAMA_CACHE_TYPE_K = os.getenv("MAGE_CACHE_TYPE_K", "f16")
+LLAMA_CACHE_TYPE_V = os.getenv("MAGE_CACHE_TYPE_V", "f16")
+LLAMA_DEVICE = os.getenv("MAGE_LLAMA_DEVICE", "")
+INFERENCE_TIMEOUT = int(os.getenv("MAGE_INFERENCE_TIMEOUT", "600"))
+TRANSCODE_PRESET = os.getenv("MAGE_TRANSCODE_PRESET", "veryfast")
+TRANSCODE_CRF = int(os.getenv("MAGE_TRANSCODE_CRF", "18"))
+NATIVE_VIDEO_CODECS = {"h264", "hevc"}
+QUALITY_PRESETS = {
+    1: {"name": "Fast", "sampled_frames": 96, "max_pixels": 90000},
+    2: {"name": "Efficient", "sampled_frames": 160, "max_pixels": 120000},
+    3: {"name": "Balanced", "sampled_frames": 256, "max_pixels": 150000},
+    4: {"name": "Detailed", "sampled_frames": 288, "max_pixels": 170000},
+    5: {"name": "Maximum", "sampled_frames": 320, "max_pixels": 180000},
+}
 
 _preprocess_slots = asyncio.Semaphore(PREPROCESS_CONCURRENCY)
+_inference_slots = asyncio.Semaphore(1)
 _llama_process: subprocess.Popen | None = None
+_cache_state_lock = threading.Lock()
+_active_cache_keys: dict[str, int] = {}
+_model_settings = {
+    "ctx_size": int(os.getenv("MAGE_CTX_SIZE", "16384")),
+    "batch_size": LLAMA_BATCH_SIZE,
+    "ubatch_size": LLAMA_UBATCH_SIZE,
+    "cache_type_k": LLAMA_CACHE_TYPE_K,
+    "cache_type_v": LLAMA_CACHE_TYPE_V,
+}
+_restart_lock = asyncio.Lock()
+_vram_baseline = 0
+
+
+class InferenceRequestError(RuntimeError):
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+def _read_number(path: Path) -> int:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def _read_amd_vram() -> tuple[int, int, str]:
+    """Best-effort DRM VRAM counters for the configured Vulkan device."""
+    render = Path(os.getenv("MAGE_VULKAN_DEVICE", "/dev/dri/renderD128")).name
+    for node in Path("/sys/class/drm").glob("card[0-9]*"):
+        device = node / "device"
+        # Match the render node through the device's drm children.
+        if not (device / "drm" / render).exists():
+            continue
+        used = _read_number(device / "mem_info_vram_used")
+        total = _read_number(device / "mem_info_vram_total")
+        if total:
+            return used, total, node.name
+    return 0, 0, ""
+
+
+def _process_rss(pid: int) -> int:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def _nvidia_pid_vram(pid: int) -> tuple[int, int]:
+    try:
+        result = subprocess.run([
+            "nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"
+        ], text=True, capture_output=True, timeout=3)
+        used = sum(int(parts[1].strip()) * 1024 * 1024 for line in result.stdout.splitlines()
+                   if len(parts := line.split(",")) == 2 and int(parts[0].strip()) == pid)
+        total_result = subprocess.run([
+            "nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"
+        ], text=True, capture_output=True, timeout=3)
+        total = sum(int(line.strip()) * 1024 * 1024 for line in total_result.stdout.splitlines() if line.strip())
+        return used, total
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0, 0
 
 
 def _llama_url(path: str) -> str:
@@ -63,30 +149,51 @@ def _wait_llama(process: subprocess.Popen, timeout: int = 180) -> None:
     raise TimeoutError("llama-server did not become healthy")
 
 
-def _start_llama() -> subprocess.Popen:
+def _start_llama(settings: dict | None = None) -> subprocess.Popen:
+    settings = settings or _model_settings
     model = os.getenv("MAGE_MODEL", "/models/mage-vl-backbone-Q8_0.gguf")
     mmproj = os.getenv("MAGE_MMPROJ", "/models/mage-vit-mmproj-Q8_0.gguf")
-    ctx = os.getenv("MAGE_CTX_SIZE", "32768")
     command = [
         LLAMA_SERVER, "--model", model, "--mmproj", mmproj,
         "--host", LLAMA_HOST, "--port", str(LLAMA_PORT),
-        "--n-gpu-layers", "99", "--ctx-size", ctx,
+        "--n-gpu-layers", "99", "--ctx-size", str(settings["ctx_size"]),
         "--parallel", "1", "--flash-attn", "on",
+        "--batch-size", str(settings["batch_size"]),
+        "--ubatch-size", str(settings["ubatch_size"]),
+        "--cache-type-k", settings["cache_type_k"],
+        "--cache-type-v", settings["cache_type_v"],
         "--no-cache-prompt", "--cache-ram", "0",
     ]
+    if LLAMA_DEVICE:
+        command.extend(["--device", LLAMA_DEVICE])
     process = subprocess.Popen(command)
     _wait_llama(process)
     return process
 
 
+async def _watch_llama(process: subprocess.Popen) -> None:
+    while True:
+        await asyncio.sleep(2)
+        if process.poll() is not None:
+            if process is not _llama_process:
+                return
+            # Uvicorn is PID 1 in the container. Terminating it lets Docker's
+            # restart policy recreate the complete gateway/model process tree.
+            os.kill(os.getpid(), signal.SIGTERM)
+            return
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global _llama_process
+    global _llama_process, _vram_baseline
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _vram_baseline = _read_amd_vram()[0]
     _llama_process = _start_llama()
+    watchdog = asyncio.create_task(_watch_llama(_llama_process))
     try:
         yield
     finally:
+        watchdog.cancel()
         if _llama_process and _llama_process.poll() is None:
             _llama_process.terminate()
             try:
@@ -96,6 +203,169 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Mage-VL native video gateway", lifespan=lifespan)
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return FileResponse(Path(__file__).with_name("frontend.html"), media_type="text/html")
+
+
+@app.get("/v1/system/metrics")
+def system_metrics():
+    llama_pid = _llama_process.pid if _llama_process and _llama_process.poll() is None else 0
+    gateway_rss = _process_rss(os.getpid())
+    llama_rss = _process_rss(llama_pid) if llama_pid else 0
+    amd_used, amd_total, card = _read_amd_vram()
+    nv_used, nv_total = _nvidia_pid_vram(llama_pid) if llama_pid else (0, 0)
+    if nv_total:
+        vram = {"used_bytes": nv_used, "total_bytes": nv_total, "method": "nvidia-smi per process"}
+    elif amd_total:
+        vram = {
+            "used_bytes": max(0, amd_used - _vram_baseline), "device_used_bytes": amd_used,
+            "total_bytes": amd_total, "method": f"DRM {card} device delta from startup baseline",
+        }
+    else:
+        vram = {"used_bytes": None, "total_bytes": None, "method": "unavailable"}
+    return {
+        "ram": {"gateway_rss_bytes": gateway_rss, "llama_rss_bytes": llama_rss,
+                "total_rss_bytes": gateway_rss + llama_rss, "method": "/proc RSS"},
+        "vram": vram,
+        "model_pid": llama_pid,
+        "settings": dict(_model_settings),
+    }
+
+
+@app.get("/v1/system/settings")
+def model_settings():
+    return dict(_model_settings)
+
+
+@app.post("/v1/system/restart")
+async def restart_model(
+    ctx_size: int = Form(...), batch_size: int = Form(...), ubatch_size: int = Form(...),
+    cache_type_k: str = Form(...), cache_type_v: str = Form(...),
+):
+    global _llama_process
+    if ctx_size < 2048 or ctx_size > 131072 or batch_size < 128 or batch_size > 8192:
+        raise HTTPException(400, "context or batch size is outside the safe range")
+    if ubatch_size < 32 or ubatch_size > batch_size:
+        raise HTTPException(400, "ubatch must be between 32 and batch size")
+    allowed_cache = {"f16", "q8_0", "q4_0"}
+    if cache_type_k not in allowed_cache or cache_type_v not in allowed_cache:
+        raise HTTPException(400, "unsupported KV cache type")
+    async with _restart_lock:
+        old = _llama_process
+        old_settings = dict(_model_settings)
+        pending_settings = dict(ctx_size=ctx_size, batch_size=batch_size, ubatch_size=ubatch_size,
+                                cache_type_k=cache_type_k, cache_type_v=cache_type_v)
+        _llama_process = None
+        if old and old.poll() is None:
+            old.terminate()
+            try:
+                await asyncio.to_thread(old.wait, 20)
+            except subprocess.TimeoutExpired:
+                old.kill()
+        try:
+            new_process = await asyncio.to_thread(_start_llama, pending_settings)
+        except Exception as exc:
+            try:
+                _llama_process = await asyncio.to_thread(_start_llama, old_settings)
+                asyncio.create_task(_watch_llama(_llama_process))
+            except Exception:
+                os.kill(os.getpid(), signal.SIGTERM)
+            raise HTTPException(500, f"model restart failed; previous settings restored: {exc}") from exc
+        _llama_process = new_process
+        _model_settings.clear()
+        _model_settings.update(pending_settings)
+        asyncio.create_task(_watch_llama(new_process))
+        return {"status": "ok", "settings": dict(_model_settings), "model_pid": new_process.pid}
+
+
+def _visual_manifest(key: str, time_offset: float = 0) -> dict:
+    asset = CACHE_DIR / "assets" / key
+    meta = json.loads((asset / "meta.json").read_text())
+    positions = __import__("numpy").load(asset / "src_patch_position.npy", allow_pickle=False)
+    files = meta["canvas_files"]
+    if not files or len(positions) % len(files):
+        raise ValueError("invalid cached canvas metadata")
+    fps = float(meta["fps"])
+    per_canvas = len(positions) // len(files)
+    manifest, all_frames = [], set()
+    for index, filename in enumerate(files):
+        frame_ids = positions[index * per_canvas:(index + 1) * per_canvas, 0]
+        frame_ids = sorted({int(value) for value in frame_ids if value >= 0})
+        if not frame_ids:
+            continue
+        timestamps = [round(time_offset + value / fps, 3) for value in frame_ids]
+        all_frames.update(frame_ids)
+        manifest.append({
+            "index": index,
+            "url": f"/v1/video/previews/{key}/{filename}",
+            "start_seconds": timestamps[0],
+            "end_seconds": timestamps[-1],
+            "timestamps": timestamps,
+            "source_frames": frame_ids,
+        })
+    all_frames = sorted(all_frames)
+    # One representative full frame per codec window (four canvases). These
+    # are a readable overview, while "all" preserves every patch source time.
+    highlights = []
+    for offset in range(0, len(manifest), 4):
+        window = sorted({frame for item in manifest[offset:offset + 4] for frame in item["source_frames"]})
+        if window:
+            highlights.append(window[len(window) // 2])
+    return {
+        "canvases": manifest,
+        "highlights": [{"frame": frame, "seconds": round(time_offset + frame / fps, 3),
+                        "url": f"/v1/video/frames/{key}/{frame}.jpg"} for frame in highlights],
+        "frames": [{"frame": frame, "seconds": round(time_offset + frame / fps, 3),
+                    "url": f"/v1/video/frames/{key}/{frame}.jpg"} for frame in all_frames],
+    }
+
+
+@app.get("/v1/video/previews/{key}/{filename}")
+def video_preview(key: str, filename: str):
+    if len(key) != 64 or any(char not in "0123456789abcdef" for char in key):
+        raise HTTPException(404, "preview not found")
+    if not filename.startswith("canvas_") or Path(filename).name != filename:
+        raise HTTPException(404, "preview not found")
+    path = CACHE_DIR / "assets" / key / filename
+    if not path.is_file():
+        raise HTTPException(404, "preview not found")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
+
+
+@app.get("/v1/video/frames/{key}/{frame}.jpg")
+def video_frame(key: str, frame: int):
+    if len(key) != 64 or any(char not in "0123456789abcdef" for char in key) or frame < 0:
+        raise HTTPException(404, "frame not found")
+    asset = CACHE_DIR / "assets" / key
+    output = asset / "previews" / f"{frame}.jpg"
+    meta_path = asset / "meta.json"
+    if not meta_path.is_file():
+        raise HTTPException(404, "frame not found")
+    positions = __import__("numpy").load(asset / "src_patch_position.npy", allow_pickle=False)
+    if frame not in positions[:, 0]:
+        raise HTTPException(404, "frame was not analyzed")
+    if not output.is_file():
+        meta = json.loads(meta_path.read_text())
+        source = Path(meta["video"])
+        # The temporary source path is intentionally not durable. Extract from
+        # a retained, normalized preview copy generated during preparation.
+        source = asset / "source-preview.mp4"
+        if not source.is_file():
+            raise HTTPException(410, "frame preview source expired")
+        output.parent.mkdir(exist_ok=True)
+        temp = output.with_suffix(".tmp.jpg")
+        result = subprocess.run([
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(source), "-vf", f"select=eq(n\\,{frame})", "-frames:v", "1",
+            "-q:v", "3", str(temp),
+        ], capture_output=True, timeout=60)
+        if result.returncode or not temp.is_file():
+            raise HTTPException(500, "could not extract frame preview")
+        temp.replace(output)
+    return FileResponse(output, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
 def _probe(path: Path) -> dict:
@@ -121,8 +391,6 @@ def _probe(path: Path) -> dict:
 
 
 def _validate_probe(info: dict) -> None:
-    if info["codec"] not in {"h264", "hevc"}:
-        raise ValueError(f"unsupported codec {info['codec']!r}; expected H.264 or HEVC")
     if info["duration"] <= 0 or info["duration"] > MAX_DURATION_SECONDS:
         raise ValueError(f"duration must be within 0..{MAX_DURATION_SECONDS:g} seconds")
     if info["width"] <= 0 or info["height"] <= 0:
@@ -131,10 +399,31 @@ def _validate_probe(info: dict) -> None:
         raise ValueError(f"dimensions exceed {MAX_WIDTH}x{MAX_HEIGHT}")
 
 
-def _cache_key(content_hash: str) -> str:
+def _quality_settings(level: int) -> dict:
+    if level not in QUALITY_PRESETS:
+        raise ValueError("quality must be between 1 and 5")
+    return QUALITY_PRESETS[level]
+
+
+def _cache_key(content_hash: str, quality: int = 3, start_seconds: float = 0, end_seconds: float = 0) -> str:
+    settings = _quality_settings(quality)
     config = {
-        "format": 1, "max_pixels": MAX_PIXELS,
-        "sampled_frames": SAMPLED_FRAMES, "patch": 16,
+        "format": 3,
+        "codec_video_prep": "0.2.5",
+        "quality": quality,
+        "clip": [round(start_seconds, 3), round(end_seconds, 3)],
+        "max_pixels": settings["max_pixels"],
+        "sampled_frames": settings["sampled_frames"],
+        "grouping_mode": "readiness",
+        "group_size": 32,
+        "images_per_group": 4,
+        "patch": 16,
+        "readiness_sum_threshold": 0,
+        "min_group_frames": 8,
+        "max_group_frames": 64,
+        "avoid_keyframes": True,
+        "canvas_format": "jpg",
+        "normalizer": {"codec": "h264", "preset": TRANSCODE_PRESET, "crf": TRANSCODE_CRF},
     }
     raw = content_hash + json.dumps(config, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()
@@ -143,28 +432,75 @@ def _cache_key(content_hash: str) -> str:
 def _enforce_cache_limit(keep_key: str) -> None:
     bundles_dir = CACHE_DIR / "bundles"
     assets_dir = CACHE_DIR / "assets"
-    entries = []
-    total = 0
-    for bundle in bundles_dir.glob("*.mcv"):
-        key = bundle.stem
-        asset = assets_dir / key
-        size = bundle.stat().st_size
-        if asset.exists():
-            size += sum(p.stat().st_size for p in asset.rglob("*") if p.is_file())
-        total += size
-        entries.append((bundle.stat().st_mtime, key, size, bundle, asset))
-    for _, key, size, bundle, asset in sorted(entries):
-        if total <= CACHE_MAX_BYTES:
-            break
-        if key == keep_key:
-            continue
-        bundle.unlink(missing_ok=True)
-        shutil.rmtree(asset, ignore_errors=True)
-        total -= size
+    with _cache_state_lock:
+        entries = []
+        total = 0
+        for bundle in bundles_dir.glob("*.mcv"):
+            key = bundle.stem
+            asset = assets_dir / key
+            try:
+                size = bundle.stat().st_size
+                mtime = bundle.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if asset.exists():
+                size += sum(p.stat().st_size for p in asset.rglob("*") if p.is_file())
+            total += size
+            entries.append((mtime, key, size, bundle, asset))
+        for _, key, size, bundle, asset in sorted(entries):
+            if total <= CACHE_MAX_BYTES:
+                break
+            if key == keep_key or _active_cache_keys.get(key, 0):
+                continue
+            bundle.unlink(missing_ok=True)
+            shutil.rmtree(asset, ignore_errors=True)
+            total -= size
 
 
-def _prepare_bundle(video: Path, content_hash: str) -> tuple[Path, bool, float]:
-    key = _cache_key(content_hash)
+def _activate_cache_key(key: str) -> None:
+    with _cache_state_lock:
+        _active_cache_keys[key] = _active_cache_keys.get(key, 0) + 1
+
+
+def _deactivate_cache_key(key: str) -> None:
+    with _cache_state_lock:
+        remaining = _active_cache_keys.get(key, 0) - 1
+        if remaining > 0:
+            _active_cache_keys[key] = remaining
+        else:
+            _active_cache_keys.pop(key, None)
+
+
+def _normalize_video(video: Path, destination: Path, codec: str,
+                     start_seconds: float = 0, end_seconds: float = 0) -> tuple[Path, bool, float]:
+    clipped = start_seconds > 0 or end_seconds > 0
+    if codec in NATIVE_VIDEO_CODECS and not clipped:
+        return video, False, 0.0
+    started = time.monotonic()
+    command = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+    ]
+    if start_seconds > 0:
+        command.extend(["-ss", f"{start_seconds:.3f}"])
+    command.extend(["-i", str(video)])
+    if end_seconds > 0:
+        command.extend(["-t", f"{end_seconds - start_seconds:.3f}"])
+    command.extend([
+        "-map", "0:v:0", "-an", "-c:v", "libx264",
+        "-preset", TRANSCODE_PRESET, "-crf", str(TRANSCODE_CRF),
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(destination),
+    ])
+    result = subprocess.run(command, text=True, capture_output=True, timeout=PREPROCESS_TIMEOUT)
+    if result.returncode or not destination.is_file() or destination.stat().st_size == 0:
+        detail = (result.stderr or result.stdout or "ffmpeg produced no output")[-2000:]
+        raise ValueError(f"video codec {codec!r} could not be converted to H.264: {detail}")
+    return destination, True, time.monotonic() - started
+
+
+def _prepare_bundle(video: Path, content_hash: str, source_codec: str, quality: int = 3,
+                    start_seconds: float = 0, end_seconds: float = 0) -> tuple[Path, str, bool, float, bool, float]:
+    settings = _quality_settings(quality)
+    key = _cache_key(content_hash, quality, start_seconds, end_seconds)
     bundle = CACHE_DIR / "bundles" / f"{key}.mcv"
     lock_path = CACHE_DIR / "locks" / f"{key}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,8 +508,9 @@ def _prepare_bundle(video: Path, content_hash: str) -> tuple[Path, bool, float]:
     fcntl.flock(lock_handle, fcntl.LOCK_EX)
     if bundle.exists():
         os.utime(bundle, None)
+        _activate_cache_key(key)
         lock_handle.close()
-        return bundle, True, 0.0
+        return bundle, key, True, 0.0, source_codec not in NATIVE_VIDEO_CODECS, 0.0
     asset = CACHE_DIR / "assets" / key
     bundle.parent.mkdir(parents=True, exist_ok=True)
     asset.parent.mkdir(parents=True, exist_ok=True)
@@ -181,12 +518,14 @@ def _prepare_bundle(video: Path, content_hash: str) -> tuple[Path, bool, float]:
     temp_asset = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=asset.parent))
     temp_bundle = bundle.with_suffix(f".{os.getpid()}.tmp")
     try:
+        normalized, transcoded, normalize_seconds = _normalize_video(
+            video, video.with_name("normalized-h264.mp4"), source_codec, start_seconds, end_seconds)
         command = [
-            "codec-video-prep", "--video", str(video), "--out_dir", str(temp_asset),
-            "--num_sampled_frames", str(SAMPLED_FRAMES),
+            "codec-video-prep", "--video", str(normalized), "--out_dir", str(temp_asset),
+            "--num_sampled_frames", str(settings["sampled_frames"]),
             "--grouping_mode", "readiness", "--group_size", "32",
             "--images_per_group", "4", "--patch", "16",
-            "--max_pixels", str(MAX_PIXELS), "--readiness_sum_threshold", "0",
+            "--max_pixels", str(settings["max_pixels"]), "--readiness_sum_threshold", "0",
             "--min_group_frames", "8", "--max_group_frames", "64",
             "--avoid_keyframes", "--canvas_format", "jpg",
         ]
@@ -197,10 +536,14 @@ def _prepare_bundle(video: Path, content_hash: str) -> tuple[Path, bool, float]:
             raise RuntimeError((result.stderr or result.stdout)[-2000:])
         subprocess.run(["python3", PACKER, str(temp_asset), str(temp_bundle)],
                        check=True, timeout=120)
+        # Keep a local visual-only source for lazy full-frame previews. This is
+        # private cache data and follows the same LRU lifecycle as the bundle.
+        shutil.copy2(normalized, temp_asset / "source-preview.mp4")
         if asset.exists():
             shutil.rmtree(asset)
         temp_asset.rename(asset)
         temp_bundle.replace(bundle)
+        _activate_cache_key(key)
         _enforce_cache_limit(key)
     except Exception:
         shutil.rmtree(temp_asset, ignore_errors=True)
@@ -208,7 +551,7 @@ def _prepare_bundle(video: Path, content_hash: str) -> tuple[Path, bool, float]:
         raise
     finally:
         lock_handle.close()
-    return bundle, False, time.monotonic() - started
+    return bundle, key, False, time.monotonic() - started, transcoded, normalize_seconds
 
 
 def _infer(media_path: Path, prompt: str, max_tokens: int, media_type: str = "input_video",
@@ -235,10 +578,16 @@ def _infer(media_path: Path, prompt: str, max_tokens: int, media_type: str = "in
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=600) as response:
+        with urllib.request.urlopen(request, timeout=INFERENCE_TIMEOUT) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(exc.read().decode(errors="replace")) from exc
+        raw = exc.read().decode(errors="replace")
+        try:
+            body = json.loads(raw)
+            detail = body.get("error", {}).get("message") or body.get("detail") or raw
+        except json.JSONDecodeError:
+            detail = raw
+        raise InferenceRequestError(exc.code, str(detail)[-2000:]) from exc
 
 
 async def _save_upload(upload: UploadFile, destination: Path, limit: int = MAX_UPLOAD_BYTES) -> tuple[str, int]:
@@ -257,6 +606,12 @@ async def _save_upload(upload: UploadFile, destination: Path, limit: int = MAX_U
 @app.get("/health")
 def health():
     healthy = _llama_process is not None and _llama_process.poll() is None
+    if healthy:
+        try:
+            with urllib.request.urlopen(_llama_url("/health"), timeout=1) as response:
+                healthy = response.status == 200
+        except Exception:
+            healthy = False
     return JSONResponse({"status": "ok" if healthy else "error"}, status_code=200 if healthy else 503)
 
 
@@ -268,6 +623,8 @@ async def analyze_image(
 ):
     if not prompt.strip():
         raise HTTPException(400, "prompt must not be empty")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise HTTPException(400, f"prompt exceeds {MAX_PROMPT_CHARS} characters")
     if max_tokens < 1 or max_tokens > MAX_NEW_TOKENS:
         raise HTTPException(400, f"max_tokens must be between 1 and {MAX_NEW_TOKENS}")
     temp_dir = Path(tempfile.mkdtemp(prefix="mage-image-"))
@@ -299,8 +656,9 @@ async def analyze_image(
             mime_type = "image/jpeg"
         else:
             mime_type = {"JPEG": "image/jpeg", "PNG": "image/png"}[image_format]
-        response = await asyncio.to_thread(
-            _infer, infer_path, prompt, max_tokens, "image_url", mime_type)
+        async with _inference_slots:
+            response = await asyncio.to_thread(
+                _infer, infer_path, prompt, max_tokens, "image_url", mime_type)
         response["mage_image"] = {
             "format": image_format.lower(), "width": width, "height": height,
             "processed_width": processed_width, "processed_height": processed_height,
@@ -309,6 +667,9 @@ async def analyze_image(
         return response
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    except InferenceRequestError as exc:
+        status = 422 if 400 <= exc.status < 500 else 502
+        raise HTTPException(status, exc.detail) from exc
     except Exception as exc:
         raise HTTPException(500, f"image analysis failed: {exc}") from exc
     finally:
@@ -321,34 +682,147 @@ async def analyze_video(
     video: UploadFile = File(...),
     prompt: str = Form(...),
     max_tokens: int = Form(MAX_NEW_TOKENS),
+    quality: int = Form(3),
+    start_seconds: float = Form(0),
+    end_seconds: float = Form(0),
 ):
     if not prompt.strip():
         raise HTTPException(400, "prompt must not be empty")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise HTTPException(400, f"prompt exceeds {MAX_PROMPT_CHARS} characters")
     if max_tokens < 1 or max_tokens > MAX_NEW_TOKENS:
         raise HTTPException(400, f"max_tokens must be between 1 and {MAX_NEW_TOKENS}")
     temp_dir = Path(tempfile.mkdtemp(prefix="mage-upload-"))
     path = temp_dir / "input.mp4"
+    active_cache_key = None
     try:
         content_hash, size = await _save_upload(video, path)
         info = await asyncio.to_thread(_probe, path)
         _validate_probe(info)
+        if start_seconds < 0 or end_seconds < 0 or start_seconds >= info["duration"]:
+            raise ValueError("invalid analysis range")
+        if end_seconds == 0:
+            end_seconds = info["duration"]
+        if end_seconds > info["duration"] + 0.1 or end_seconds - start_seconds < 0.25:
+            raise ValueError("analysis range must be at least 0.25 seconds and within the video")
         async with _preprocess_slots:
-            bundle, cache_hit, preprocess_seconds = await asyncio.to_thread(
-                _prepare_bundle, path, content_hash)
-        response = await asyncio.to_thread(_infer, bundle, prompt, max_tokens)
+            bundle, active_cache_key, cache_hit, preprocess_seconds, transcoded, normalize_seconds = await asyncio.to_thread(
+                _prepare_bundle, path, content_hash, info["codec"], quality, start_seconds, end_seconds)
+        async with _inference_slots:
+            response = await asyncio.to_thread(_infer, bundle, prompt, max_tokens)
         response["mage_video"] = {
             **info, "upload_bytes": size, "cache_hit": cache_hit,
             "preprocess_seconds": preprocess_seconds,
-            "canvas_count": sum(1 for _ in (CACHE_DIR / "assets" / _cache_key(content_hash)).glob("canvas_*.*")),
-            "max_pixels": MAX_PIXELS, "sampled_frames": SAMPLED_FRAMES,
+            "transcoded": transcoded, "normalize_seconds": normalize_seconds,
+            "inference_codec": "h264" if transcoded else info["codec"],
+            "canvas_count": sum(1 for _ in (CACHE_DIR / "assets" / _cache_key(content_hash, quality, start_seconds, end_seconds)).glob("canvas_*.*")),
+            "quality": _quality_settings(quality),
+            "range": {"start_seconds": start_seconds, "end_seconds": end_seconds},
         }
         return response
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    except InferenceRequestError as exc:
+        status = 422 if 400 <= exc.status < 500 else 502
+        raise HTTPException(status, exc.detail) from exc
     except subprocess.TimeoutExpired as exc:
         raise HTTPException(504, "video preprocessing timed out") from exc
     except Exception as exc:
         raise HTTPException(500, f"video analysis failed: {exc}") from exc
     finally:
+        if active_cache_key is not None:
+            _deactivate_cache_key(active_cache_key)
         await video.close()
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@app.post("/v1/video/prepare")
+async def prepare_video(
+    video: UploadFile = File(...),
+    quality: int = Form(3),
+    start_seconds: float = Form(0),
+    end_seconds: float = Form(0),
+):
+    """Preprocess a video and expose the exact codec canvases sent to Mage-ViT."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="mage-preview-"))
+    path = temp_dir / "input.mp4"
+    active_cache_key = None
+    try:
+        content_hash, size = await _save_upload(video, path)
+        info = await asyncio.to_thread(_probe, path)
+        _validate_probe(info)
+        if start_seconds < 0 or end_seconds < 0 or start_seconds >= info["duration"]:
+            raise ValueError("invalid analysis range")
+        if end_seconds == 0:
+            end_seconds = info["duration"]
+        if end_seconds > info["duration"] + 0.1 or end_seconds - start_seconds < 0.25:
+            raise ValueError("analysis range must be at least 0.25 seconds and within the video")
+        async with _preprocess_slots:
+            bundle, active_cache_key, cache_hit, preprocess_seconds, transcoded, normalize_seconds = await asyncio.to_thread(
+                _prepare_bundle, path, content_hash, info["codec"], quality, start_seconds, end_seconds)
+        visual = await asyncio.to_thread(_visual_manifest, active_cache_key, start_seconds)
+        return {
+            "cache_key": active_cache_key,
+            "bundle_bytes": bundle.stat().st_size,
+            "upload_bytes": size,
+            "cache_hit": cache_hit,
+            "preprocess_seconds": preprocess_seconds,
+            "transcoded": transcoded,
+            "normalize_seconds": normalize_seconds,
+            "video": info,
+            "range": {"start_seconds": start_seconds, "end_seconds": end_seconds},
+            **visual,
+            "quality": _quality_settings(quality),
+        }
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(504, "video preprocessing timed out") from exc
+    except Exception as exc:
+        raise HTTPException(500, f"video preparation failed: {exc}") from exc
+    finally:
+        if active_cache_key is not None:
+            _deactivate_cache_key(active_cache_key)
+        await video.close()
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@app.post("/v1/video/analyze-prepared")
+async def analyze_prepared_video(
+    cache_key: str = Form(...),
+    prompt: str = Form(...),
+    max_tokens: int = Form(MAX_NEW_TOKENS),
+):
+    if len(cache_key) != 64 or any(char not in "0123456789abcdef" for char in cache_key):
+        raise HTTPException(400, "invalid cache key")
+    if not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
+        raise HTTPException(400, "invalid prompt")
+    if max_tokens < 1 or max_tokens > MAX_NEW_TOKENS:
+        raise HTTPException(400, f"max_tokens must be between 1 and {MAX_NEW_TOKENS}")
+    bundle = CACHE_DIR / "bundles" / f"{cache_key}.mcv"
+    if not bundle.is_file():
+        raise HTTPException(404, "prepared video expired; upload it again")
+    _activate_cache_key(cache_key)
+    try:
+        async with _inference_slots:
+            response = await asyncio.to_thread(_infer, bundle, prompt, max_tokens)
+        meta = json.loads((CACHE_DIR / "assets" / cache_key / "meta.json").read_text())
+        response["mage_video"] = {
+            "codec": meta.get("codec_name"),
+            "width": meta.get("stream_hw", [0, 0])[1],
+            "height": meta.get("stream_hw", [0, 0])[0],
+            "duration": meta.get("metadata", {}).get("duration"),
+            "cache_hit": True,
+            "preprocess_seconds": 0.0,
+            "canvas_count": len(meta.get("canvas_files", [])),
+            "max_pixels": MAX_PIXELS,
+            "sampled_frames": SAMPLED_FRAMES,
+        }
+        return response
+    except InferenceRequestError as exc:
+        status = 422 if 400 <= exc.status < 500 else 502
+        raise HTTPException(status, exc.detail) from exc
+    except Exception as exc:
+        raise HTTPException(500, f"prepared video analysis failed: {exc}") from exc
+    finally:
+        _deactivate_cache_key(cache_key)

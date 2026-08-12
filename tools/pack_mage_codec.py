@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import struct
 from pathlib import Path
 
@@ -16,6 +17,9 @@ MAGIC = b"MAGECV1\0"
 def block_order(positions: np.ndarray, height: int, width: int) -> np.ndarray:
     patch = 16
     merge = 2
+    if height <= 0 or width <= 0 or height % (patch * merge) or width % (patch * merge):
+        raise ValueError(
+            f"canvas dimensions must be positive and divisible by {patch * merge}: {width}x{height}")
     h, w = height // patch, width // patch
     if positions.shape != (h * w, 3):
         raise ValueError(f"position shape {positions.shape} does not match canvas grid {h}x{w}")
@@ -26,9 +30,26 @@ def block_order(positions: np.ndarray, height: int, width: int) -> np.ndarray:
 
 
 def pack(cache: Path, output: Path) -> None:
-    meta = json.loads((cache / "meta.json").read_text())
-    source = np.load(cache / "src_patch_position.npy").astype("<i4", copy=False)
-    canvas_paths = [cache / name for name in meta["canvas_files"]]
+    meta_path = cache / "meta.json"
+    positions_path = cache / "src_patch_position.npy"
+    if not meta_path.is_file() or not positions_path.is_file():
+        raise ValueError("codec-video-prep output must contain meta.json and src_patch_position.npy")
+    meta = json.loads(meta_path.read_text())
+    canvas_names = meta.get("canvas_files")
+    if not isinstance(canvas_names, list) or not canvas_names:
+        raise ValueError("meta.json canvas_files must be a non-empty list")
+    if any(not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts
+           for name in canvas_names):
+        raise ValueError("canvas_files contains an invalid path")
+    source = np.load(positions_path, allow_pickle=False)
+    if source.ndim != 2 or source.shape[1] != 3 or not np.issubdtype(source.dtype, np.integer):
+        raise ValueError(f"src_patch_position.npy must be an integer Nx3 array, got {source.shape}/{source.dtype}")
+    if source.size == 0 or source.size > 16 * 1024 * 1024 * 3:
+        raise ValueError(f"invalid patch-position count: {len(source)}")
+    if np.any(source < np.iinfo(np.int32).min) or np.any(source > np.iinfo(np.int32).max):
+        raise ValueError("patch positions exceed int32 range")
+    source = source.astype("<i4", copy=False)
+    canvas_paths = [cache / name for name in canvas_names]
     if len(source) % len(canvas_paths):
         raise ValueError("patch position count is not divisible by canvas count")
     per_canvas = len(source) // len(canvas_paths)
@@ -41,6 +62,10 @@ def pack(cache: Path, output: Path) -> None:
             continue
         if not valid.all():
             raise ValueError(f"partially padded canvas is unsupported: {path}")
+        if not path.is_file():
+            raise ValueError(f"canvas file is missing: {path}")
+        with Image.open(path) as image:
+            image.verify()
         with Image.open(path) as image:
             width, height = image.size
         kept_images.append(path.read_bytes())
@@ -50,6 +75,8 @@ def pack(cache: Path, output: Path) -> None:
         raise ValueError(f"usable canvas count must be nonzero and divisible by four: {len(kept_images)}")
     positions = np.concatenate(kept_positions).astype("<i4", copy=False)
     fps = float(meta["fps"])
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError(f"fps must be finite and positive: {fps}")
 
     header = MAGIC + struct.pack("<fIII", fps, len(kept_images), len(positions), 0)
     with output.open("wb") as handle:

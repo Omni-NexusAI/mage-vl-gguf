@@ -1,6 +1,9 @@
 .git
 .env
 models
+cache
+.hf-venv
+.venv
 *.gguf
 __pycache__
 *.pyc

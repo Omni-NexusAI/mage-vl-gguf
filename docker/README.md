@@ -89,6 +89,9 @@ resized automatically.
 
 ## Analyze an MP4
 
+The easiest path is to open <http://localhost:8080>, select the file and click
+**Analyze video**. The equivalent command-line request is:
+
 ```bash
 curl --fail http://localhost:8080/v1/video/analyze \
   -F video=@./video.mp4 \
@@ -96,6 +99,8 @@ curl --fail http://localhost:8080/v1/video/analyze \
   -F max_tokens=256
 ```
 
-The gateway accepts H.264 and HEVC, runs `codec-video-prep`, packs MAGECV1,
-caches the result, and calls the native patched llama.cpp runtime. No separate
-preprocessing command or Transformers process is required.
+The gateway sends H.264 and HEVC directly to `codec-video-prep`. AV1, VP9,
+MPEG-4 Part 2 and other FFmpeg-readable video streams are converted to H.264
+automatically. It then packs MAGECV1, caches the result, and calls native
+patched llama.cpp. No separate preprocessing command or Transformers process
+is required. Audio tracks are ignored.

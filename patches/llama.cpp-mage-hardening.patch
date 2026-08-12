@@ -1,0 +1,99 @@
+diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cmath>
+ #include <cstring>
+ #include <stdexcept>
+ #include <vector>
+@@ -395,10 +396,13 @@ static mtmd_bitmap * mage_codec_bundle_from_buf(const unsigned char * buf, size
+     const uint32_t n_positions = read_u32();
+     const uint32_t reserved = read_u32();
+     (void) reserved;
+-    if (!(fps > 0.0f) || n_canvases == 0 || n_canvases > 1024 ||
++    if (!std::isfinite(fps) || !(fps > 0.0f) || n_canvases == 0 || n_canvases > 1024 ||
+             n_positions == 0 || n_positions > 16 * 1024 * 1024) {
+         throw std::runtime_error("invalid Mage codec bundle header");
+     }
++    if (n_canvases % 4 != 0 || n_positions % n_canvases != 0 || n_positions % 4 != 0) {
++        throw std::runtime_error("Mage codec canvas/position counts are not aligned");
++    }
+     if ((uint64_t)n_positions * 3 * 4 > len - off) {
+         throw std::runtime_error("Mage codec positions exceed bundle size");
+     }
+@@ -419,6 +423,11 @@ static mtmd_bitmap * mage_codec_bundle_from_buf(const unsigned char * buf, size
+         if (!rgb) {
+             throw std::runtime_error("failed to decode Mage codec canvas");
+         }
++        if (nx <= 0 || ny <= 0 || nx % 32 != 0 || ny % 32 != 0 ||
++                (uint64_t) nx * (uint64_t) ny > 16 * 1024 * 1024) {
++            stbi_image_free(rgb);
++            throw std::runtime_error("invalid Mage codec canvas dimensions");
++        }
+         canvases.entries.emplace_back(mtmd_bitmap_init((uint32_t)nx, (uint32_t)ny, rgb));
+         stbi_image_free(rgb);
+         off += jpeg_len;
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -2310,8 +2311,10 @@ mtmd_bitmap * mtmd_bitmap_init_mage_codec(
+         size_t n_patch_positions,
+         const int32_t * patch_positions,
+         float fps) {
+-    if (n_canvases == 0 || canvases == nullptr ||
+-            n_patch_positions == 0 || patch_positions == nullptr || fps <= 0.0f) {
++    if (n_canvases == 0 || canvases == nullptr || n_canvases % 4 != 0 ||
++            n_patch_positions == 0 || n_patch_positions % n_canvases != 0 ||
++            n_patch_positions % 4 != 0 || patch_positions == nullptr ||
++            !std::isfinite(fps) || fps <= 0.0f || n_patch_positions > SIZE_MAX / 3) {
+         return nullptr;
+     }
+     auto * bundle = new mtmd_bitmap(nullptr, 0, 0);
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -151,10 +151,11 @@ struct server_batch {
+         batch_rendered    = false;
+         has_embd          = false;
+         has_token_ids     = false;
+-        if (batch.token == nullptr) {
+-            batch.token = tokens_ptr;
+-            batch.embd  = nullptr;
+-        }
++        // render() may temporarily point token/embedding/position arrays into
++        // vectors owned by this object. Never let llama_batch_free() free those
++        // borrowed pointers during shutdown.
++        batch.token = tokens_ptr;
++        batch.embd  = nullptr;
+         batch.pos = positions_ptr;
+     }
+ 
+@@ -3536,6 +3536,17 @@ private:
+ 
+                         const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+                         const size_t chunk_tokens = mtmd_input_chunk_get_n_tokens(chunk.get());
++                        if (chunk_tokens > (size_t) n_batch) {
++                            SLT_ERR(slot, "media chunk has %zu decoder tokens, exceeding batch size %d\n",
++                                    chunk_tokens, n_batch);
++                            send_error(slot,
++                                string_format("media chunk (%zu tokens) exceeds decoder batch size (%d); "
++                                              "increase --batch-size or reduce media resolution",
++                                              chunk_tokens, n_batch),
++                                ERROR_TYPE_INVALID_REQUEST);
++                            slot.release();
++                            break;
++                        }
+                         if (batch.size() > 0 && batch.size() + (int32_t) chunk_tokens > n_batch) {
+                             break;
+                         }

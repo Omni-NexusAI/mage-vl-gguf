@@ -40,10 +40,12 @@ model repository.
 ## Quick start: native llama.cpp server
 
 The included images compile a pinned llama.cpp revision, apply the Mage-ViT
-runtime patch, and include the image/video dependencies.
+runtime patch, and include the image/video dependencies. The unused upstream
+llama.cpp Web UI is disabled at build time; this avoids Node/npm and mutable UI
+downloads, while the gateway provides its own local upload page.
 
 This repository is the complete runtime distribution: Docker clones pinned
-llama.cpp, applies `patches/llama.cpp-mage-runtime.patch`, compiles it, and
+llama.cpp, applies the Mage runtime and prefill patches from `patches/`, compiles it, and
 starts `llama-server` with both GGUF files. A separate llama.cpp fork checkout
 is not required.
 
@@ -69,7 +71,11 @@ curl --fail http://localhost:8080/health
 ```
 
 The first build compiles our patched llama.cpp and may take several minutes.
-When `/health` succeeds, upload a JPEG/PNG image:
+When `/health` succeeds, open <http://localhost:8080> in a browser, choose an
+MP4, enter a question and click **Analyze video**. No manual conversion or
+codec command is required.
+
+For scripts, upload a JPEG/PNG image:
 
 ```bash
 curl --fail http://localhost:8080/v1/image/analyze \
@@ -78,8 +84,10 @@ curl --fail http://localhost:8080/v1/image/analyze \
   -F max_tokens=32
 ```
 
-Or upload an ordinary H.264/HEVC MP4. The container performs codec-aware
-preprocessing, packs MAGECV1, and runs native GGUF inference automatically:
+Or upload an ordinary MP4. H.264 and HEVC go directly to the official
+codec-aware preprocessor; AV1, VP9, MPEG-4 Part 2 and other FFmpeg-readable
+video codecs are converted to high-quality H.264 automatically. The container
+then packs MAGECV1 and runs native GGUF inference:
 
 ```bash
 curl --fail http://localhost:8080/v1/video/analyze \
@@ -132,28 +140,56 @@ their sysfs relationship and can fail authentication when names are rewritten.
 An NVIDIA image is available with `--profile cuda`; it needs the NVIDIA
 Container Toolkit. See [docker/README.md](docker/README.md).
 
-The public gateway intentionally exposes only `/health`, `/v1/image/analyze`
-and `/v1/video/analyze`; the internal llama-server listens only inside the
-container. Preprocessed videos are cached by content hash and preprocessing
-settings, so a repeated upload skips codec preprocessing.
+The public gateway exposes only the local upload page, `/health`,
+`/v1/image/analyze`, `/v1/video/prepare`, `/v1/video/analyze-prepared`,
+`/v1/video/analyze` and read-only
+codec-canvas previews; the internal llama-server listens
+only inside the container. Preprocessed videos are cached by content hash and
+all output-affecting preprocessing settings, so a repeated upload skips both
+transcoding and codec preprocessing. Video audio tracks are deliberately
+ignored: Mage-VL analyzes visual content, not speech or sound.
+
+The browser panel previews the local MP4 immediately, shows preprocessing and
+inference progress, renders the model answer and PP/TG metrics, and displays
+the exact codec canvases passed into Mage-ViT. A canvas is a spatial mosaic of
+selected source-frame patches, not necessarily a conventional full frame.
+Every card therefore reports its exact source-frame timestamp range and the
+complete timestamp list derived from `src_patch_position.npy`.
+The player includes a two-handle analysis-range selector. Only the selected
+interval is decoded and cached, while every preview timestamp is translated
+back to the absolute timeline of the original video.
+Its five-step Speed/Detail control changes both temporal sampling (96–320
+frames) and the codec-canvas pixel budget (90k–180k). The optional thorough
+text scan deliberately runs a separate OCR-focused inference pass: experiments
+showed that a single general event prompt can omit a readable static caption
+even at the highest visual-detail setting.
+
+Advanced settings can reload the model with a different context, batch,
+micro-batch and F16/Q8/Q4 KV cache after an explicit confirmation. If the new
+configuration cannot start, the gateway attempts to restore the previous one.
+The resource panel reports combined gateway+llama resident RAM on Linux. On
+NVIDIA it uses per-process `nvidia-smi` VRAM; on AMD/Vulkan, where the kernel
+does not expose reliable per-process VRAM, it reports the selected DRM device's
+increase over the pre-load baseline and labels that method explicitly.
 
 ### Defaults for a 16 GiB GPU
 
-The shipped profile uses one request slot and `ctx=32768`. On a Radeon AI PRO
-R9700 with Vulkan, a 15.5 s 720p H.264 test used the following steady VRAM:
+The shipped profile uses one request slot, F16 KV cache and `ctx=16384`. On a
+Radeon AI PRO R9700 with Vulkan, the 50.64-second 1080x1920 H.264 test clip
+described in the benchmark repository produced 8,099 prompt tokens:
 
-| Backbone + vision | VRAM | Video prefill | Decode |
-|---|---:|---:|---:|
-| Q8 + Q8 | 10.41 GiB | 1,099 tok/s | 87.6 tok/s |
-| Q8 + F16 | 10.70 GiB | 1,085 tok/s | 88.2 tok/s |
-| Q4 + Q8 | 8.75 GiB | 1,043 tok/s | 128.4 tok/s |
-| Q4 + F16 | 9.04 GiB | 1,057 tok/s | 130.2 tok/s |
+| Backbone + vision | Peak VRAM | Video prefill | Decode | Request wall |
+|---|---:|---:|---:|---:|
+| Q8 + Q8 | 7.56 GiB | 2,691 tok/s | 80.66 tok/s | 4.16 s |
 
-These are end-to-end server stage counters after codec preprocessing; prefill
-includes the native mixed text/vision decoder batch. Exact values depend on
-driver, prompt, canvas count and power state.
+The runtime prefill patch combines successive timestamp-text and visual spans
+until the decoder batch is full. Before this patch, the same input created many
+small Vulkan submissions and reached only 1,221 tok/s. With the patch and
+`ctx=32768` it reached 2,718 tok/s and used about 10.4 GiB; reducing the
+preallocated context to 16k retains the same F16 KV values while saving roughly
+2.8 GiB. Exact values depend on driver, prompt, canvas count and power state.
 
-Safety/resource defaults live in `.env`: 32,768 context tokens, one concurrent
+Safety/resource defaults live in `.env`: 16,384 context tokens, one concurrent
 preprocessor, 2 GiB upload, 60-minute duration, 3840x2160 source video, 256
 sampled frames, 150,000 pixels per video canvas, 256 generated tokens, and a
 15-minute preprocessing timeout. JPEG/PNG images are automatically reduced to
@@ -161,6 +197,14 @@ at most 1,048,576 pixels to keep image and video workloads within the 16 GiB
 profile. The content-addressed preprocessing cache is capped at 50 GiB and
 evicts least-recently-used entries. Change the corresponding `MAGE_*` values in `.env`, then recreate the
 service with `docker compose --profile vulkan up -d --force-recreate vulkan`.
+
+The most useful tuning variables are `LLAMA_ARG_CTX_SIZE` (context/VRAM),
+`MAGE_SAMPLED_FRAMES` (temporal coverage), `MAGE_MAX_PIXELS` (tokens per codec
+canvas), `MAGE_IMAGE_MAX_PIXELS`, and `MAGE_MAX_NEW_TOKENS`. Decoder submission
+is explicitly pinned to `MAGE_BATCH_SIZE=2048`, `MAGE_UBATCH_SIZE=512` and F16
+KV cache. If a custom image setting creates a visual chunk larger than the
+decoder batch, the API returns a clear 422 error instead of accepting a
+truncated prompt; increase `MAGE_BATCH_SIZE` or reduce image pixels.
 
 Video duration is not mapped one-to-one to context: the default samples at most
 256 frames and readiness grouping produced 24--52 canvases (about 4,800--10,400
@@ -267,6 +311,7 @@ cd llama.cpp
 git checkout a52077c4cabb4f3c0298329c9d2dd1324d5604cb
 git apply ../patches/llama.cpp-mage-conversion.patch
 git apply ../patches/llama.cpp-mage-runtime.patch
+git apply ../patches/llama.cpp-mage-prefill.patch
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements/requirements-convert_hf_to_gguf.txt
@@ -337,6 +382,16 @@ Q8+vision F16 — 80/80 deterministic semantic checks. No Transformers process,
 ROCm runtime, BF16 reconstruction, or duplicate model allocation was used.
 The reusable harness is `tests/native_sanity.sh`. These small fixtures validate
 the execution path; they do not replace MMBench or Video-MME.
+
+A subsequent hardening pass repeated image and cached-video inference for all
+four quantization pairs through the public gateway. It also tested an original
+AV1-in-MP4 upload (automatic H.264 conversion), malformed MAGECV1 rejection,
+cache reuse, health propagation and graceful shutdown. That pass found and
+fixed a borrowed mixed-batch embedding pointer that was incorrectly retained
+until `llama_batch_free()`, plus a silent oversized-media-batch edge case.
+The release patch chain is compiled on every push by
+`.github/workflows/ci.yml`; GPU quality/performance checks remain release-gate
+tests because hosted CI has no suitable Vulkan/CUDA device or model weights.
 
 ## License and upstream projects
 
