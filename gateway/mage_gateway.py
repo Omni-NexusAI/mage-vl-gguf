@@ -555,7 +555,7 @@ def _prepare_bundle(video: Path, content_hash: str, source_codec: str, quality: 
 
 
 def _infer(media_path: Path, prompt: str, max_tokens: int, media_type: str = "input_video",
-           mime_type: str = "application/octet-stream") -> dict:
+           mime_type: str = "application/octet-stream", json_schema: dict | None = None) -> dict:
     media = base64.b64encode(media_path.read_bytes()).decode("ascii")
     if media_type == "image_url":
         media_part = {"type": "image_url", "image_url": {
@@ -573,6 +573,11 @@ def _infer(media_path: Path, prompt: str, max_tokens: int, media_type: str = "in
         "max_tokens": max_tokens,
         "cache_prompt": False,
     }
+    if json_schema is not None:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "mage_live_decision", "strict": True, "schema": json_schema},
+        }
     request = urllib.request.Request(
         _llama_url("/v1/chat/completions"), data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
@@ -588,6 +593,50 @@ def _infer(media_path: Path, prompt: str, max_tokens: int, media_type: str = "in
         except json.JSONDecodeError:
             detail = raw
         raise InferenceRequestError(exc.code, str(detail)[-2000:]) from exc
+
+
+LIVE_DECISION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "people": {"type": "integer", "minimum": 0},
+        "scene": {"type": "string", "maxLength": 80},
+        "actions": {"type": "string", "maxLength": 100},
+        "visible_text": {"type": "string", "maxLength": 80},
+        "alarm": {"type": "boolean"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    },
+    "required": ["people", "scene", "actions", "visible_text", "alarm", "confidence"],
+    "additionalProperties": False,
+}
+
+
+def _prepare_ephemeral_bundle(video: Path, source_codec: str, quality: int,
+                              workspace: Path) -> tuple[Path, float, bool, float, int]:
+    """Prepare one live window without writing to the persistent preview cache."""
+    settings = _quality_settings(quality)
+    started = time.monotonic()
+    normalized, transcoded, normalize_seconds = _normalize_video(
+        video, workspace / "normalized-h264.mp4", source_codec)
+    asset = workspace / "codec"
+    bundle = workspace / "window.mcv"
+    command = [
+        "codec-video-prep", "--video", str(normalized), "--out_dir", str(asset),
+        "--num_sampled_frames", str(settings["sampled_frames"]),
+        "--grouping_mode", "readiness", "--group_size", "32",
+        "--images_per_group", "4", "--patch", "16",
+        "--max_pixels", str(settings["max_pixels"]), "--readiness_sum_threshold", "0",
+        "--min_group_frames", "8", "--max_group_frames", "64",
+        "--avoid_keyframes", "--canvas_format", "jpg",
+    ]
+    if PREPROCESS_THREADS > 0:
+        command.extend(["--thread_count", str(PREPROCESS_THREADS)])
+    result = subprocess.run(command, text=True, capture_output=True, timeout=PREPROCESS_TIMEOUT)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout)[-2000:])
+    subprocess.run(["python3", PACKER, str(asset), str(bundle)], check=True,
+                   capture_output=True, text=True, timeout=120)
+    canvas_count = sum(1 for _ in asset.glob("canvas_*.*"))
+    return bundle, time.monotonic() - started, transcoded, normalize_seconds, canvas_count
 
 
 async def _save_upload(upload: UploadFile, destination: Path, limit: int = MAX_UPLOAD_BYTES) -> tuple[str, int]:
@@ -826,3 +875,73 @@ async def analyze_prepared_video(
         raise HTTPException(500, f"prepared video analysis failed: {exc}") from exc
     finally:
         _deactivate_cache_key(cache_key)
+
+
+@app.post("/v1/live/analyze-window")
+async def analyze_live_window(
+    video: UploadFile = File(...),
+    quality: int = Form(2),
+    max_tokens: int = Form(256),
+):
+    """Analyze one bounded live window with no persistent media cache.
+
+    The endpoint returns schema-constrained JSON suitable for downstream alarm
+    logic. Callers must still debounce/confirm alarms across multiple windows.
+    """
+    if max_tokens < 32 or max_tokens > MAX_NEW_TOKENS:
+        raise HTTPException(400, f"max_tokens must be between 32 and {MAX_NEW_TOKENS}")
+    temp_dir = Path(tempfile.mkdtemp(prefix="mage-live-"))
+    path = temp_dir / "window.mp4"
+    request_started = time.monotonic()
+    try:
+        _, size = await _save_upload(video, path, MAX_UPLOAD_BYTES)
+        info = await asyncio.to_thread(_probe, path)
+        _validate_probe(info)
+        if info["duration"] > 30:
+            raise ValueError("live window must not exceed 30 seconds")
+        async with _preprocess_slots:
+            bundle, preprocess_seconds, transcoded, normalize_seconds, canvas_count = await asyncio.to_thread(
+                _prepare_ephemeral_bundle, path, info["codec"], quality, temp_dir)
+        prompt = (
+            "Analyze this surveillance video window. Count visible people and describe only "
+            "observable scene/actions/text. Set alarm=true only for visible trespassing, forced "
+            "entry, violence, theft, vandalism, fire, or another immediate safety threat. Ordinary "
+            "presence, conversation, walking, television footage, and uncertainty are alarm=false. "
+            "Keep scene/actions/text extremely brief; visible_text contains at most one important label."
+        )
+        async with _inference_slots:
+            response = await asyncio.to_thread(
+                _infer, bundle, prompt, max_tokens, "input_video", "application/octet-stream",
+                LIVE_DECISION_SCHEMA)
+        raw = response["choices"][0]["message"].get("content", "")
+        if response["choices"][0].get("finish_reason") == "length":
+            raise RuntimeError("schema-constrained decision exceeded max_tokens")
+        try:
+            decision = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"schema-constrained model response was not JSON: {raw!r}") from exc
+        response["mage_live"] = {
+            **info,
+            "upload_bytes": size,
+            "persistent_cache": False,
+            "preprocess_seconds": preprocess_seconds,
+            "normalize_seconds": normalize_seconds,
+            "transcoded": transcoded,
+            "canvas_count": canvas_count,
+            "request_seconds": time.monotonic() - request_started,
+            "quality": _quality_settings(quality),
+            "decision": decision,
+        }
+        return response
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except InferenceRequestError as exc:
+        status = 422 if 400 <= exc.status < 500 else 502
+        raise HTTPException(status, exc.detail) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(504, "live preprocessing timed out") from exc
+    except Exception as exc:
+        raise HTTPException(500, f"live analysis failed: {exc}") from exc
+    finally:
+        await video.close()
+        shutil.rmtree(temp_dir, ignore_errors=True)

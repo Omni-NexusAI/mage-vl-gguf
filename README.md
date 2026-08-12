@@ -105,6 +105,35 @@ curl --fail http://localhost:8080/v1/video/analyze \
   -F max_tokens=256
 ```
 
+### Continuous RTSP/HLS monitoring
+
+The live endpoint uses short, independent windows and schema-constrained JSON.
+Unlike uploaded videos, live windows are never added to the persistent preview
+cache: their MP4, codec canvases and MAGECV1 bundle are deleted after every
+decision. The prompt cache is disabled, so each decision replaces the previous
+slot context; the allocated KV buffer remains resident only for performance.
+
+```bash
+python3 tools/live_monitor.py 'rtsp://USER:PASSWORD@CAMERA_IP/stream1' \
+  --transport tcp --window 8 --quality 2
+```
+
+The monitor opens FFmpeg once, continuously segments the stream, submits only
+closed windows to `/v1/live/analyze-window`, and immediately deletes each local
+segment. Every output line contains timing data and a constrained decision with
+`people`, `scene`, `actions`, `visible_text`, `alarm` and `confidence`.
+
+For a 16 GiB GPU, 8-second windows and quality 2 are a practical starting point.
+On a Radeon AI PRO R9700, 720p H.264 windows took 3.0–3.5 seconds from completed
+upload to decision with zero persistent-cache growth. Source latency depends on
+the camera/network. Never actuate a siren from one model result: require repeated
+positive windows and combine them with motion/person events and a cooldown.
+
+```bash
+curl --fail http://localhost:8080/v1/live/analyze-window \
+  -F video=@window.mp4 -F quality=2 -F max_tokens=256
+```
+
 Stop the service with `docker compose --profile vulkan down`. Subsequent starts
 can omit `--build`:
 

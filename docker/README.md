@@ -104,3 +104,19 @@ MPEG-4 Part 2 and other FFmpeg-readable video streams are converted to H.264
 automatically. It then packs MAGECV1, caches the result, and calls native
 patched llama.cpp. No separate preprocessing command or Transformers process
 is required. Audio tracks are ignored.
+
+## Analyze a continuous RTSP/HLS stream
+
+`/v1/live/analyze-window` returns grammar-constrained decision JSON and deletes
+all temporary video/canvas data after every request. Use the included
+single-connection segmenter:
+
+```bash
+python3 tools/live_monitor.py 'rtsp://USER:PASSWORD@CAMERA_IP/stream1' \
+  --transport tcp --window 8 --quality 2
+```
+
+The persistent upload/preview cache does not grow in this mode. Each request
+starts with a fresh logical context; llama.cpp keeps only the allocated KV
+buffer resident. Treat `alarm` as a signal requiring multi-window confirmation,
+not as a safe direct actuator command.
