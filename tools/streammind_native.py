@@ -48,6 +48,10 @@ def arguments() -> argparse.Namespace:
     p.add_argument("--max-tokens", type=int, default=128)
     p.add_argument("--interval-segments", type=int, default=0,
                    help="also generate periodically; 0 disables periodic generation")
+    p.add_argument("--drop-stale", action=argparse.BooleanOptionalAction, default=True,
+                   help="drop closed transport segments when the consumer falls behind")
+    p.add_argument("--max-pending-segments", type=int, default=1,
+                   help="maximum closed segments retained before stale ones are dropped")
     return p.parse_args()
 
 
@@ -86,15 +90,42 @@ def duration(path: Path) -> float:
         return 0.0
 
 
-def emit_runner_line(line: str, stream_started: float) -> dict | None:
+def video_info(path: Path) -> dict:
+    result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,avg_frame_rate", "-of", "json", str(path)],
+        text=True, capture_output=True)
+    try:
+        stream = json.loads(result.stdout)["streams"][0]
+        numerator, denominator = map(float, stream.get("avg_frame_rate", "0/1").split("/"))
+        return {"source_width": int(stream["width"]), "source_height": int(stream["height"]),
+                "source_fps": numerator / denominator if denominator else 0}
+    except (ValueError, KeyError, IndexError, json.JSONDecodeError):
+        return {"source_width": 0, "source_height": 0, "source_fps": 0}
+
+
+def emit_runner_line(line: str, stream_started: float,
+                     submitted: dict[int, dict] | None = None) -> dict | None:
     """Forward native JSON while attaching observable transport latency."""
     try:
         payload = json.loads(line)
     except json.JSONDecodeError:
         print(line, end="", flush=True)
         return None
+    elapsed = time.monotonic() - stream_started
     if "event" not in payload:
-        payload["stream_elapsed_seconds"] = time.monotonic() - stream_started
+        payload["stream_elapsed_seconds"] = elapsed
+    if payload.get("event") in {"response", "suppressed"} and submitted is not None:
+        segment = int(payload.get("segment", -1))
+        metadata = submitted.pop(segment, {})
+        payload.update({key: metadata[key] for key in (
+            "preprocess_seconds", "source_duration_seconds", "source_end_seconds",
+            "submitted_elapsed_seconds", "pending_segments", "source_width", "source_height",
+            "source_fps") if key in metadata})
+        payload["stream_elapsed_seconds"] = elapsed
+        source_end = float(metadata.get("source_end_seconds", 0))
+        payload["live_delay_seconds"] = max(0.0, elapsed - source_end)
+        payload["segment_rtf"] = ((elapsed - float(metadata.get("segment_started_elapsed", elapsed))) /
+                                  max(0.001, float(metadata.get("source_duration_seconds", 0.001))))
     print(json.dumps(payload, separators=(",", ":")), flush=True)
     return payload
 
@@ -130,6 +161,8 @@ def main() -> int:
     args = arguments()
     if args.segment_seconds <= 0:
         raise ValueError("--segment-seconds must be positive")
+    if args.max_pending_segments < 1:
+        raise ValueError("--max-pending-segments must be positive")
     work = Path(tempfile.mkdtemp(prefix="mage-streammind-"))
     segments = work / "segments"
     segments.mkdir()
@@ -151,7 +184,7 @@ def main() -> int:
     if args.source.lower().startswith("rtsp://"):
         input_options += ["-rtsp_transport", args.rtsp_transport]
     if args.source.lower().startswith(("http://", "https://")):
-        input_options += ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
+        input_options += ["-re", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1",
                           "-reconnect_on_http_error", "4xx,5xx", "-reconnect_delay_max", "5"]
     if args.realtime and not args.source.lower().startswith(("rtsp://", "http://", "https://")):
         input_options += ["-re"]
@@ -165,6 +198,9 @@ def main() -> int:
     ]
     ffmpeg: subprocess.Popen | None = None
     processed: set[Path] = set()
+    submitted: dict[int, dict] = {}
+    submission_index = 0
+    dropped_segments = 0
     process_started = time.monotonic()
     stream_started = process_started
     assert runner.stdout and runner.stdin
@@ -187,7 +223,7 @@ def main() -> int:
             first = False
             if line is None:
                 return
-            emit_runner_line(line, stream_started)
+            emit_runner_line(line, stream_started, submitted)
     try:
         deadline = time.monotonic() + args.startup_timeout
         while True:
@@ -201,7 +237,7 @@ def main() -> int:
                     raise RuntimeError(f"native StreamMind runner exited with {runner.returncode}")
                 continue
             if line is not None:
-                payload = emit_runner_line(line, stream_started)
+                payload = emit_runner_line(line, stream_started, submitted)
                 try:
                     if payload and payload.get("event") == "ready":
                         print(json.dumps({"event": "runner_ready",
@@ -219,6 +255,17 @@ def main() -> int:
             # FFmpeg is still writing the last visible file. When it exits, the
             # last file also becomes eligible.
             eligible = candidates if ffmpeg.poll() is not None else candidates[:-1]
+            pending = [item for item in eligible if item not in processed]
+            if args.drop_stale and len(pending) > args.max_pending_segments:
+                stale = pending[:-args.max_pending_segments]
+                for segment in stale:
+                    index = int(segment.stem)
+                    processed.add(segment)
+                    segment.unlink(missing_ok=True)
+                    dropped_segments += 1
+                    print(json.dumps({"event": "segment_dropped", "segment": index,
+                                      "reason": "stale_backlog", "dropped_segments": dropped_segments,
+                                      "pending_segments": len(pending)}), flush=True)
             for segment in eligible:
                 if segment in processed or not complete_file(segment):
                     continue
@@ -233,14 +280,26 @@ def main() -> int:
                 asset = work / f"codec-{segment.stem}"
                 bundle = work / f"{segment.stem}.mcv"
                 started = time.monotonic()
+                segment_index = int(segment.stem)
+                segment_duration = duration(segment)
+                dimensions = video_info(segment)
                 prepare(segment, bundle, asset, args)
                 runner.stdin.write(str(bundle) + "\n")
                 runner.stdin.flush()
                 processed.add(segment)
+                elapsed = time.monotonic() - stream_started
+                metadata = {"preprocess_seconds": time.monotonic() - started,
+                            "source_duration_seconds": segment_duration,
+                            "source_end_seconds": (segment_index + 1) * args.segment_seconds,
+                            "segment_started_elapsed": started - stream_started,
+                            "submitted_elapsed_seconds": elapsed,
+                            "pending_segments": len([item for item in eligible if item not in processed])}
+                metadata.update(dimensions)
+                submitted[submission_index] = metadata
+                submission_index += 1
                 print(json.dumps({"event": "segment_submitted", "segment": segment.name,
-                                  "preprocess_seconds": time.monotonic() - started,
-                                  "stream_elapsed_seconds": time.monotonic() - stream_started,
-                                  "source_duration_seconds": duration(segment)}), flush=True)
+                                  **metadata, "stream_elapsed_seconds": elapsed,
+                                  "dropped_segments": dropped_segments}), flush=True)
                 shutil.rmtree(asset, ignore_errors=True)
                 segment.unlink(missing_ok=True)
                 # Bound producer lead. The runner emits one or more rows per
@@ -257,7 +316,8 @@ def main() -> int:
         code = ffmpeg.returncode or runner.wait()
         drain_runner()
         print(json.dumps({"event": "stream_complete",
-                          "wall_seconds": time.monotonic() - stream_started}), flush=True)
+                          "wall_seconds": time.monotonic() - stream_started,
+                          "dropped_segments": dropped_segments}), flush=True)
         return code
     finally:
         if ffmpeg is not None and ffmpeg.poll() is None:

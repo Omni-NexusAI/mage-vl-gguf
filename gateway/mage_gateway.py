@@ -94,6 +94,23 @@ def _live_public(session: dict) -> dict:
               if key not in {"stop", "thread", "process", "workspace", "last_signature"}}
     public["results"] = list(public["results"])
     public["errors"] = list(public["errors"])
+    samples = [item for item in public["results"] if "live_delay_seconds" in item]
+    delays = sorted(float(item["live_delay_seconds"]) for item in samples)
+    rtfs = sorted(float(item.get("segment_rtf", 0)) for item in samples)
+    def percentile(values: list[float], fraction: float) -> float | None:
+        if not values:
+            return None
+        return values[min(len(values) - 1, max(0, round((len(values) - 1) * fraction)))]
+    public["telemetry"] = {
+        "samples": len(samples), "delay_current_seconds": delays[-1] if delays else None,
+        "delay_p50_seconds": percentile(delays, 0.50),
+        "delay_p95_seconds": percentile(delays, 0.95),
+        "rtf_p50": percentile(rtfs, 0.50), "rtf_p95": percentile(rtfs, 0.95),
+        "pending_segments": session.get("pending_segments", 0),
+        "dropped_segments": session.get("dropped_segments", 0),
+        "realtime_stable": bool(samples) and (percentile(rtfs, 0.95) or 99) < 0.8
+            and session.get("pending_segments", 0) <= 1,
+    }
     return public
 
 
@@ -280,7 +297,9 @@ def _run_live_session(session_id: str) -> None:
                    "--prompt", session["prompt"], "--threshold", str(threshold),
                    "--max-tokens", str(session["max_tokens"]),
                    "--interval-segments", str(interval_segments),
-                   "--rtsp-transport", session["rtsp_transport"]]
+                   "--rtsp-transport", session["rtsp_transport"],
+                   "--max-pending-segments", str(session["max_pending_segments"])]
+        command.append("--drop-stale" if session["drop_stale"] else "--no-drop-stale")
         env = os.environ.copy()
         env["GGML_VK_VISIBLE_DEVICES"] = os.getenv("MAGE_LIVE_VULKAN_DEVICE", "0")
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -304,6 +323,13 @@ def _run_live_session(session_id: str) -> None:
                 record = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if record.get("event") == "segment_dropped":
+                session["dropped_segments"] = int(record.get("dropped_segments", 0))
+                session["pending_segments"] = int(record.get("pending_segments", 0))
+                continue
+            if record.get("event") == "segment_submitted":
+                session["pending_segments"] = int(record.get("pending_segments", 0))
+                continue
             if record.get("event") not in {None, "response", "suppressed"}:
                 continue
             try:
@@ -324,6 +350,15 @@ def _run_live_session(session_id: str) -> None:
                       "timestamps": len(decisions.get(segment, []))},
                       "answer": record.get("answer"),
                       "request_seconds": float(record.get("generation_ms", 0)) / 1000,
+                      "preprocess_seconds": float(record.get("preprocess_seconds", 0)),
+                      "source_duration_seconds": float(record.get("source_duration_seconds", session["window_seconds"])),
+                      "source_width": int(record.get("source_width", 0)),
+                      "source_height": int(record.get("source_height", 0)),
+                      "source_fps": float(record.get("source_fps", 0)),
+                      "stream_elapsed_seconds": float(record.get("stream_elapsed_seconds", 0)),
+                      "live_delay_seconds": float(record.get("live_delay_seconds", 0)),
+                      "segment_rtf": float(record.get("segment_rtf", 0)),
+                      "pending_segments": int(record.get("pending_segments", 0)),
                       "vision_encode_count": int(record.get("vision_encode_count", 0)),
                       "shared_vision_embeddings": int(record.get("vision_encode_count", 0)) == 1}
             session["results"].append(result)
@@ -349,6 +384,8 @@ def _run_live_session(session_id: str) -> None:
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
         session.pop("process", None)
+        if session["status"] == "stopping":
+            session["status"] = "stopped"
         with _runtime_switch_lock:
             if _llama_process is None and not any(
                     s is not session and s["status"] in {"starting", "running", "stopping"}
@@ -1259,6 +1296,8 @@ async def start_live_session(
     quality: int = Form(2),
     max_tokens: int = Form(128),
     rtsp_transport: str = Form("tcp"),
+    drop_stale: bool = Form(True),
+    max_pending_segments: int = Form(1),
 ):
     if not source.strip() or len(source) > 4096:
         raise HTTPException(400, "invalid live source")
@@ -1274,6 +1313,8 @@ async def start_live_session(
         raise HTTPException(400, "invalid quality or max_tokens")
     if rtsp_transport not in {"tcp", "udp"}:
         raise HTTPException(400, "invalid RTSP transport")
+    if not 1 <= max_pending_segments <= 16:
+        raise HTTPException(400, "max_pending_segments must be between 1 and 16")
     with _live_sessions_lock:
         if any(s["status"] in {"starting", "running", "stopping"} for s in _live_sessions.values()):
             raise HTTPException(409, "another live session is already active")
@@ -1284,6 +1325,8 @@ async def start_live_session(
         "min_gap_seconds": min_gap_seconds, "window_seconds": window_seconds,
         "sensitivity": sensitivity, "quality": quality, "max_tokens": max_tokens,
         "rtsp_transport": rtsp_transport, "status": "starting",
+        "drop_stale": drop_stale, "max_pending_segments": max_pending_segments,
+        "pending_segments": 0, "dropped_segments": 0,
         "created_at": time.time(), "finished_at": None, "processed_segments": 0,
         "results": [], "errors": [], "history_limit": 200,
         "stop": threading.Event(),

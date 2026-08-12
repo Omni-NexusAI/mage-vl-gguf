@@ -16,6 +16,17 @@ pinned llama.cpp source automatically; users do not need a separate fork.
 Download a backbone and matching vision projector before starting a service.
 Private repositories require access to be granted to your Hugging Face account:
 
+The simplest path is the guided installer. It detects Vulkan/CUDA and VRAM,
+selects a hardware profile, downloads the required files, writes `.env` and
+starts the service:
+
+```bash
+./install.sh
+```
+
+Set `MAGE_PROFILE=8|16|24|32` or `MAGE_BACKEND=vulkan|cuda` to override
+automatic selection. Manual installation remains available below.
+
 ```bash
 python3 -m venv .hf-venv
 .hf-venv/bin/pip install "huggingface_hub>=0.34"
@@ -114,3 +125,7 @@ localhost or supported page URL such as YouTube, then select **Start live
 analysis**. The native StreamMind runner preserves recurrent state across
 temporary transport segments and shares each Mage-ViT encoding with the gate
 and triggered Qwen response. Timestamped results appear below the player.
+The telemetry panel reports delay, p95 real-time factor, queue depth and stale
+windows dropped to remain current. Use `tools/live_benchmark.py` for a
+repeatable JSON/Markdown report; measured R9700 results are in
+[`docs/live-performance-r9700.md`](../docs/live-performance-r9700.md).

@@ -117,6 +117,19 @@ model repository.
 
 ## Quick start: native llama.cpp server
 
+### One-command guided installation
+
+After cloning the repository, the installer detects CUDA or Vulkan, estimates
+VRAM, selects an 8/16/24–32 GB profile, downloads only the required GGUF files,
+derives the matching DRM nodes/groups and starts Docker:
+
+```bash
+./install.sh
+```
+
+Override detection with `MAGE_BACKEND=vulkan|cuda` and
+`MAGE_PROFILE=8|16|24|32`. The generated `.env` remains editable.
+
 The included images compile a pinned llama.cpp revision, apply the Mage-ViT
 runtime patch, and include the image/video dependencies. The unused upstream
 llama.cpp Web UI is disabled at build time; this avoids Node/npm and mutable UI
@@ -188,6 +201,16 @@ timestamps appear immediately below the player.
 Transport segments, canvases and MAGECV1 bundles are temporary and deleted after
 consumption. Stop the live session before changing model settings. Source and
 processing latency depend on network, frame content and selected segment length.
+The UI reports live delay, p95 real-time factor (RTF), pending/dropped windows
+and whether the stream is keeping pace. **Drop stale windows** is enabled by
+default so an overloaded installation stays current instead of analyzing an
+ever-growing history.
+
+Measured R9700 results and the reproducible benchmark command are in
+[docs/live-performance-r9700.md](docs/live-performance-r9700.md). On this GPU,
+Q8+vision Q8 sustained the tested 1080p30 live source even at Maximum visual
+quality: RTF p95 `0.66`, delay p95 `4.10 s`, zero dropped windows. This measures
+Mage's selected-canvas pipeline—not neural inference over every source frame.
 
 Stop the service with `docker compose --profile vulkan down`. Subsequent starts
 can omit `--build`:

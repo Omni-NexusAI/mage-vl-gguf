@@ -1,6 +1,8 @@
 models/
 *.gguf
 .env
+.env.*
+cache/
 .venv/
 .hf-venv/
 build/
