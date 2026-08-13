@@ -14,7 +14,6 @@ vision tensors execute directly from GGUF without conversion back to BF16.
 Clone this repository first. Docker applies the included runtime patch to the
 pinned llama.cpp source automatically; users do not need a separate fork.
 Download a backbone and matching vision projector before starting a service.
-Private repositories require access to be granted to your Hugging Face account:
 
 The simplest path is the guided installer. It detects Vulkan/CUDA and VRAM,
 selects a hardware profile, downloads the required files, writes `.env` and
@@ -30,7 +29,6 @@ automatic selection. Manual installation remains available below.
 ```bash
 python3 -m venv .hf-venv
 .hf-venv/bin/pip install "huggingface_hub>=0.34"
-.hf-venv/bin/hf auth login
 .hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
   mage-vl-backbone-Q8_0.gguf mage-vit-mmproj-Q8_0.gguf \
   mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf \

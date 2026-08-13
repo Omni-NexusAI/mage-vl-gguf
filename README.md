@@ -117,7 +117,7 @@ inference; no Transformers process or BF16 reconstruction is involved.
 | `mage-dcvc-rt-inter-F16.gguf` | 41.4 MB | Stateful inter-frame codec graph |
 
 Weights are intentionally not stored in Git. All eight runtime artifacts are in
-the private [JohnTdi/Mage-VL-GGUF](https://huggingface.co/JohnTdi/Mage-VL-GGUF)
+the [JohnTdi/Mage-VL-GGUF](https://huggingface.co/JohnTdi/Mage-VL-GGUF)
 model repository.
 
 ## Quick start: native llama.cpp server
@@ -154,7 +154,6 @@ cd mage-vl-gguf
 
 python3 -m venv .hf-venv
 .hf-venv/bin/pip install "huggingface_hub>=0.34"
-.hf-venv/bin/hf auth login
 .hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
   mage-vl-backbone-Q8_0.gguf mage-vit-mmproj-Q8_0.gguf \
   mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf \

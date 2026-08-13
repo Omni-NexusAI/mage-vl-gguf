@@ -46,10 +46,6 @@ esac
 
 python3 -m venv .hf-venv
 .hf-venv/bin/pip -q install 'huggingface_hub>=0.34'
-if ! .hf-venv/bin/hf auth whoami >/dev/null 2>&1; then
-  echo "Hugging Face login is required for a private model repository."
-  .hf-venv/bin/hf auth login
-fi
 mkdir -p models cache
 .hf-venv/bin/hf download "$model_repo" "$backbone" "$vision" \
   mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf \
