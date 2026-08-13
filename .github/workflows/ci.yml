@@ -28,6 +28,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Audit Python dependencies
+        run: |
+          python3 -m pip install --disable-pip-version-check pip-audit
+          python3 -m pip_audit -r gateway/requirements.txt
+          python3 -m pip_audit -r requirements.txt
       - name: Validate Python and Compose
         run: |
           python3 -m py_compile gateway/mage_gateway.py tools/pack_mage_codec.py examples/image_request.py
