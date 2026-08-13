@@ -25,8 +25,9 @@ preserving recurrent state.
 
 ### MP4, RTSP and HLS input
 
-`streammind_native.py` is a transport/preprocessing adapter. FFmpeg decodes the
-video and `codec-video-prep` builds Mage codec canvases; neither executes a
+`streammind_native.py` is a transport/preprocessing adapter. In incremental
+mode one persistent FFmpeg process decodes the stream and the open readiness
+selector builds Mage canvases as evidence becomes sufficient; neither executes a
 neural model. Mage-ViT, the Mamba-1 EPFE and gate classifier all execute in the
 patched C++ llama.cpp runtime, so no Transformers checkpoint or BF16 duplicate
 is loaded.
@@ -49,6 +50,7 @@ python tools/streammind_native.py video.mp4 \
   --mmproj models/mage-vit-mmproj-Q8_0.gguf \
   --epfe models/mage-streammind-epfe-Q8_0.gguf \
   --classifier models/mage-streammind-cls-Q8_0.gguf \
+  --incremental-producer tools/live_codec_stream.py \
   --vulkan-device 0
 ```
 
@@ -59,12 +61,14 @@ python tools/streammind_native.py 'rtsp://user:password@camera/stream1' ...
 python tools/streammind_native.py 'https://host/live/playlist.m3u8' ...
 ```
 
-The default transport segment is 4 seconds. Change it with
-`--segment-seconds`; this controls delivery latency, not the StreamMind memory
-horizon. EPFE state continues across every segment until the process exits.
-For local files, `--realtime` makes FFmpeg feed frames at playback speed. Each
-temporary MP4, codec canvas directory and MAGECV1 bundle is deleted after the
-native runner consumes it. `--keep-workdir` is intended only for debugging.
+Incremental live mode has no fixed transport segment and writes no temporary
+MP4. At the default 8 sampled FPS it can close after the minimum eight samples
+(one second) when readiness and temporal coverage are satisfied; otherwise it
+extends up to `--sampled-frames`. EPFE state continues across every adaptive
+group until the process exits. For local files, `--realtime` makes FFmpeg feed
+frames at playback speed. Small MAGECV1 handoff bundles are deleted immediately
+after consumption. Omitting `--incremental-producer` retains the segmented
+codec-bitcost compatibility path for offline/reference work.
 
 Repeatable conversion files and local-inference instructions for
 [`microsoft/Mage-VL`](https://huggingface.co/microsoft/Mage-VL). The released
@@ -110,8 +114,10 @@ inference; no Transformers process or BF16 reconstruction is involved.
 | `mage-vit-mmproj-F16.gguf` | 661 MB | Maximum vision fidelity |
 | `mage-streammind-epfe-Q8_0.gguf` | 96.5 MB | Stateful live-stream memory |
 | `mage-streammind-cls-Q8_0.gguf` | 512.6 MB | Silent/speak gate classifier |
+| `mage-dcvc-rt-intra-F16.gguf` | 91.3 MB | First/reset frame codec graph |
+| `mage-dcvc-rt-inter-F16.gguf` | 41.4 MB | Stateful inter-frame codec graph |
 
-Weights are intentionally not stored in Git. All six release artifacts are in
+Weights are intentionally not stored in Git. All eight runtime artifacts are in
 the private [JohnTdi/Mage-VL-GGUF](https://huggingface.co/JohnTdi/Mage-VL-GGUF)
 model repository.
 
@@ -153,6 +159,7 @@ python3 -m venv .hf-venv
 .hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
   mage-vl-backbone-Q8_0.gguf mage-vit-mmproj-Q8_0.gguf \
   mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf \
+  mage-dcvc-rt-intra-F16.gguf mage-dcvc-rt-inter-F16.gguf \
   --local-dir models
 
 cp .env.example .env
@@ -193,24 +200,25 @@ curl --fail http://localhost:8080/v1/video/analyze \
 
 Open Mage-VL Studio, select **Live stream**, paste an RTSP/RTMP, direct HTTP/HLS,
 localhost or supported page URL such as YouTube, configure the response policy,
-and select **Start live analysis**. The native process preserves StreamMind's
-recurrent EPFE state across transport segments. Mage-ViT encodes a segment once;
+and select **Start live analysis**. The native C++ process performs FFmpeg
+decode, temporal sampling, DCVC-RT GGUF and Mage canvas construction, then
+preserves StreamMind's recurrent EPFE state across groups. Mage-ViT encodes a group once;
 the same embeddings feed the gate and any triggered Qwen response. Results with
 timestamps appear immediately below the player.
 
-Transport segments, canvases and MAGECV1 bundles are temporary and deleted after
-consumption. Stop the live session before changing model settings. Source and
-processing latency depend on network, frame content and selected segment length.
+The continuous path creates no transport MP4 or MAGECV1 handoff files. Stop the live session before changing
+model settings. Source and processing latency depend on network and frame content.
 The UI reports live delay, p95 real-time factor (RTF), pending/dropped windows
 and whether the stream is keeping pace. **Drop stale windows** is enabled by
 default so an overloaded installation stays current instead of analyzing an
 ever-growing history.
 
-Measured R9700 results and the reproducible benchmark command are in
+Measured R9700 capacity results are in
 [docs/live-performance-r9700.md](docs/live-performance-r9700.md). On this GPU,
-Q8+vision Q8 sustained the tested 1080p30 live source even at Maximum visual
-quality: RTF p95 `0.66`, delay p95 `4.10 s`, zero dropped windows. This measures
-Mage's selected-canvas pipeline—not neural inference over every source frame.
+the safe default accepts a 1080p/4K source but downsizes it to 480p and samples
+8 fps. Native DCVC measured 14.30 fps at 854x480, 6.34 fps at 720p and 1.55 fps
+at 1080p. The first empty-cache start can spend 15-17 seconds compiling Vulkan
+graphs; warmed sessions do not repeat that cost.
 
 Stop the service with `docker compose --profile vulkan down`. Subsequent starts
 can omit `--build`:
@@ -240,6 +248,7 @@ Download every variant if you want to switch without downloading later:
   mage-vl-backbone-Q8_0.gguf mage-vl-backbone-Q4_K_M.gguf \
   mage-vit-mmproj-Q8_0.gguf mage-vit-mmproj-F16.gguf \
   mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf \
+  mage-dcvc-rt-intra-F16.gguf mage-dcvc-rt-inter-F16.gguf \
   --local-dir models
 ```
 
@@ -531,4 +540,5 @@ tests because hosted CI has no suitable Vulkan/CUDA device or model weights.
 
 Mage-VL is Apache-2.0 licensed. llama.cpp is MIT licensed. This repository
 contains integration patches and documentation; the upstream licenses continue
-to apply to their respective code and model artifacts.
+to apply to their respective code and model artifacts. The [NOTICE](NOTICE)
+separates community code, upstream runtime and model terms.

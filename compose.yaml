@@ -20,11 +20,17 @@ services:
       - ${CACHE_DIR:-./cache}:/cache
     ports:
       - ${HOST_BIND:-127.0.0.1}:${HOST_PORT:-8080}:8080
+    extra_hosts:
+      - host.docker.internal:host-gateway
     environment:
       MAGE_MODEL: /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
       MAGE_MMPROJ: /models/${MMPROJ_FILE:-mage-vit-mmproj-Q8_0.gguf}
       MAGE_STREAMMIND_EPFE: /models/${STREAMMIND_EPFE_FILE:-mage-streammind-epfe-Q8_0.gguf}
       MAGE_STREAMMIND_CLASSIFIER: /models/${STREAMMIND_CLASSIFIER_FILE:-mage-streammind-cls-Q8_0.gguf}
+      MAGE_DCVC_INTRA_GGUF: /models/${DCVC_INTRA_FILE:-mage-dcvc-rt-intra-F16.gguf}
+      MAGE_DCVC_INTER_GGUF: /models/${DCVC_INTER_FILE:-mage-dcvc-rt-inter-F16.gguf}
+      MAGE_DCVC_DEVICE: Vulkan0
+      MAGE_DCVC_LIVE_MAX_HEIGHT: ${MAGE_DCVC_LIVE_MAX_HEIGHT:-480}
       MAGE_CTX_SIZE: ${LLAMA_ARG_CTX_SIZE:-16384}
       MAGE_MAX_UPLOAD_MB: ${MAGE_MAX_UPLOAD_MB:-2048}
       MAGE_MAX_IMAGE_UPLOAD_MB: ${MAGE_MAX_IMAGE_UPLOAD_MB:-32}
@@ -68,12 +74,18 @@ services:
       - ${CACHE_DIR:-./cache}:/cache
     ports:
       - ${HOST_BIND:-127.0.0.1}:${HOST_PORT:-8080}:8080
+    extra_hosts:
+      - host.docker.internal:host-gateway
     environment:
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       MAGE_MODEL: /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
       MAGE_MMPROJ: /models/${MMPROJ_FILE:-mage-vit-mmproj-Q8_0.gguf}
       MAGE_STREAMMIND_EPFE: /models/${STREAMMIND_EPFE_FILE:-mage-streammind-epfe-Q8_0.gguf}
       MAGE_STREAMMIND_CLASSIFIER: /models/${STREAMMIND_CLASSIFIER_FILE:-mage-streammind-cls-Q8_0.gguf}
+      MAGE_DCVC_INTRA_GGUF: /models/${DCVC_INTRA_FILE:-mage-dcvc-rt-intra-F16.gguf}
+      MAGE_DCVC_INTER_GGUF: /models/${DCVC_INTER_FILE:-mage-dcvc-rt-inter-F16.gguf}
+      MAGE_DCVC_DEVICE: CUDA0
+      MAGE_DCVC_LIVE_MAX_HEIGHT: ${MAGE_DCVC_LIVE_MAX_HEIGHT:-480}
       MAGE_CTX_SIZE: ${LLAMA_ARG_CTX_SIZE:-16384}
       MAGE_MAX_UPLOAD_MB: ${MAGE_MAX_UPLOAD_MB:-2048}
       MAGE_MAX_IMAGE_UPLOAD_MB: ${MAGE_MAX_IMAGE_UPLOAD_MB:-32}

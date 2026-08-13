@@ -52,7 +52,8 @@ if ! .hf-venv/bin/hf auth whoami >/dev/null 2>&1; then
 fi
 mkdir -p models cache
 .hf-venv/bin/hf download "$model_repo" "$backbone" "$vision" \
-  mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf --local-dir models
+  mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf \
+  mage-dcvc-rt-intra-F16.gguf mage-dcvc-rt-inter-F16.gguf --local-dir models
 cp .env.example .env
 sed -i "s/^GGUF_FILE=.*/GGUF_FILE=$backbone/;s/^MMPROJ_FILE=.*/MMPROJ_FILE=$vision/;s/^LLAMA_ARG_CTX_SIZE=.*/LLAMA_ARG_CTX_SIZE=$ctx/;s/^MAGE_CACHE_TYPE_K=.*/MAGE_CACHE_TYPE_K=$cache/;s/^MAGE_CACHE_TYPE_V=.*/MAGE_CACHE_TYPE_V=$cache/" .env
 if [[ $backend == vulkan ]]; then

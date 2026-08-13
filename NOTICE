@@ -1,0 +1,14 @@
+Mage-VL GGUF runtime distribution
+
+This repository contains community-authored integration code distributed
+under the MIT License in LICENSE.
+
+The Docker build downloads and patches llama.cpp, copyright its contributors,
+distributed under the MIT License. The upstream source is not vendored here.
+
+Mage-VL model weights and model-derived GGUF artifacts originate from
+Microsoft's Mage-VL release and remain subject to its Apache License 2.0 and
+model terms. This repository does not change the license of those weights.
+
+FFmpeg, Vulkan, CUDA, Python packages and other runtime dependencies retain
+their respective upstream licenses. Dataset content is not redistributed.

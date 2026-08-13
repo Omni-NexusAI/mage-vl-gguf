@@ -34,6 +34,7 @@ python3 -m venv .hf-venv
 .hf-venv/bin/hf download JohnTdi/Mage-VL-GGUF \
   mage-vl-backbone-Q8_0.gguf mage-vit-mmproj-Q8_0.gguf \
   mage-streammind-epfe-Q8_0.gguf mage-streammind-cls-Q8_0.gguf \
+  mage-dcvc-rt-intra-F16.gguf mage-dcvc-rt-inter-F16.gguf \
   --local-dir models
 cp .env.example .env
 ```
@@ -122,8 +123,9 @@ is required. Audio tracks are ignored.
 
 Open the browser UI, choose **Live stream**, paste an RTSP/RTMP, direct HTTP/HLS,
 localhost or supported page URL such as YouTube, then select **Start live
-analysis**. The native StreamMind runner preserves recurrent state across
-temporary transport segments and shares each Mage-ViT encoding with the gate
+analysis**. A persistent native C++ path performs FFmpeg decode, DCVC-RT GGUF,
+Mage canvas construction and inference without temporary transport MP4 files.
+The native StreamMind runner preserves recurrent state and shares each Mage-ViT encoding with the gate
 and triggered Qwen response. Timestamped results appear below the player.
 The telemetry panel reports delay, p95 real-time factor, queue depth and stale
 windows dropped to remain current. Use `tools/live_benchmark.py` for a

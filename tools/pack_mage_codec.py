@@ -71,8 +71,12 @@ def pack(cache: Path, output: Path) -> None:
         kept_images.append(path.read_bytes())
         kept_positions.append(block_order(positions, height, width))
 
-    if not kept_images or len(kept_images) % 4:
-        raise ValueError(f"usable canvas count must be nonzero and divisible by four: {len(kept_images)}")
+    # Microsoft's processor drops fully padded canvases independently.  A
+    # readiness tail can therefore leave 1-3 usable canvases in the final
+    # codec window (for example 33 from an original 9x4 layout).  Spatial 2x2
+    # merge requires each canvas' patch count, not the canvas count, / 4.
+    if not kept_images:
+        raise ValueError("usable canvas count must be nonzero")
     positions = np.concatenate(kept_positions).astype("<i4", copy=False)
     fps = float(meta["fps"])
     if not math.isfinite(fps) or fps <= 0:

@@ -1,0 +1,2879 @@
+From 78632581e4b1bcfe49d3d99e6b67c2928d2f8c8b Mon Sep 17 00:00:00 2001
+From: Mage-VL Community <mage-vl@localhost>
+Date: Thu, 13 Aug 2026 07:47:21 +0200
+Subject: [PATCH] feat: add native Mage codec streaming and DCVC-RT
+
+---
+ examples/CMakeLists.txt                       |   1 +
+ examples/mage-codec-stream/CMakeLists.txt     |  37 +
+ .../mage-codec-stream/DCVC_RT_NATIVE_PORT.md  |  91 ++
+ .../mage-codec-stream/mage-codec-canvas.cpp   | 137 +++
+ .../mage-codec-stream/mage-codec-canvas.h     |  33 +
+ .../mage-codec-stream/mage-codec-decoder.cpp  | 175 ++++
+ .../mage-codec-stream/mage-codec-decoder.h    |  39 +
+ .../mage-codec-stream/mage-codec-stream.cpp   | 350 +++++++
+ .../mage-codec-stream/mage-dcvc-graph.cpp     | 940 ++++++++++++++++++
+ .../mage-dcvc-loader-test.cpp                 | 107 ++
+ .../mage-dcvc-primitives-test.cpp             |  97 ++
+ .../mage-dcvc-primitives.cpp                  | 168 ++++
+ .../mage-codec-stream/mage-dcvc-primitives.h  |  52 +
+ .../mage-dcvc-runtime-test.cpp                |  26 +
+ .../mage-codec-stream/mage-dcvc-runtime.cpp   | 122 +++
+ .../mage-codec-stream/mage-dcvc-runtime.h     |  33 +
+ examples/mage-codec-stream/test-reference.py  |  21 +
+ ggml/include/ggml.h                           |   6 +
+ ggml/src/ggml-cpu/ggml-cpu.c                  |   1 +
+ ggml/src/ggml-cpu/ops.cpp                     |   4 +
+ ggml/src/ggml-cpu/unary-ops.cpp               |   9 +-
+ ggml/src/ggml-cpu/unary-ops.h                 |   1 +
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          |   8 +
+ .../src/ggml-vulkan/vulkan-shaders/unary.comp |   7 +-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     |   2 +
+ ggml/src/ggml.c                               |   9 +-
+ tools/mtmd/mtmd-helper.cpp                    |   2 +-
+ tools/mtmd/mtmd.cpp                           |  31 +-
+ 28 files changed, 2489 insertions(+), 20 deletions(-)
+ create mode 100644 examples/mage-codec-stream/CMakeLists.txt
+ create mode 100644 examples/mage-codec-stream/DCVC_RT_NATIVE_PORT.md
+ create mode 100644 examples/mage-codec-stream/mage-codec-canvas.cpp
+ create mode 100644 examples/mage-codec-stream/mage-codec-canvas.h
+ create mode 100644 examples/mage-codec-stream/mage-codec-decoder.cpp
+ create mode 100644 examples/mage-codec-stream/mage-codec-decoder.h
+ create mode 100644 examples/mage-codec-stream/mage-codec-stream.cpp
+ create mode 100644 examples/mage-codec-stream/mage-dcvc-graph.cpp
+ create mode 100644 examples/mage-codec-stream/mage-dcvc-loader-test.cpp
+ create mode 100644 examples/mage-codec-stream/mage-dcvc-primitives-test.cpp
+ create mode 100644 examples/mage-codec-stream/mage-dcvc-primitives.cpp
+ create mode 100644 examples/mage-codec-stream/mage-dcvc-primitives.h
+ create mode 100644 examples/mage-codec-stream/mage-dcvc-runtime-test.cpp
+ create mode 100644 examples/mage-codec-stream/mage-dcvc-runtime.cpp
+ create mode 100644 examples/mage-codec-stream/mage-dcvc-runtime.h
+ create mode 100644 examples/mage-codec-stream/test-reference.py
+
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 98324c904..50750d55e 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -33,6 +33,7 @@ else()
+     add_subdirectory(speculative-simple)
+ add_subdirectory(streammind-cls)
+ add_subdirectory(streammind-e2e)
++add_subdirectory(mage-codec-stream)
+     add_subdirectory(gen-docs)
+     add_subdirectory(training)
+     add_subdirectory(diffusion)
+diff --git a/examples/mage-codec-stream/CMakeLists.txt b/examples/mage-codec-stream/CMakeLists.txt
+new file mode 100644
+index 000000000..44eb37ca3
+--- /dev/null
++++ b/examples/mage-codec-stream/CMakeLists.txt
+@@ -0,0 +1,37 @@
++set(TARGET llama-mage-codec-stream)
++
++find_package(PkgConfig REQUIRED)
++pkg_check_modules(MAGE_FFMPEG REQUIRED IMPORTED_TARGET
++    libavformat libavcodec libavutil libswscale)
++find_package(OpenSSL REQUIRED)
++
++add_executable(${TARGET}
++    mage-codec-stream.cpp
++    mage-codec-decoder.cpp
++    mage-codec-canvas.cpp
++    mage-dcvc-runtime.cpp
++    mage-dcvc-primitives.cpp)
++target_compile_features(${TARGET} PRIVATE cxx_std_17)
++target_link_libraries(${TARGET} PRIVATE mtmd llama PkgConfig::MAGE_FFMPEG OpenSSL::SSL OpenSSL::Crypto)
++target_link_options(${TARGET} PRIVATE "LINKER:--no-as-needed")
++target_include_directories(${TARGET} PRIVATE ../../tools/mtmd)
++install(TARGETS ${TARGET} RUNTIME)
++
++set(DCVC_LOADER_TEST llama-mage-dcvc-loader-test)
++add_executable(${DCVC_LOADER_TEST} mage-dcvc-loader-test.cpp)
++target_compile_features(${DCVC_LOADER_TEST} PRIVATE cxx_std_17)
++target_link_libraries(${DCVC_LOADER_TEST} PRIVATE ggml)
++
++set(DCVC_PRIMITIVES_TEST llama-mage-dcvc-primitives-test)
++add_executable(${DCVC_PRIMITIVES_TEST} mage-dcvc-primitives-test.cpp mage-dcvc-primitives.cpp)
++target_compile_features(${DCVC_PRIMITIVES_TEST} PRIVATE cxx_std_17)
++
++set(DCVC_BLOCK_TEST llama-mage-dcvc-block-test)
++add_executable(${DCVC_BLOCK_TEST} mage-dcvc-graph.cpp mage-dcvc-primitives.cpp)
++target_compile_features(${DCVC_BLOCK_TEST} PRIVATE cxx_std_17)
++target_link_libraries(${DCVC_BLOCK_TEST} PRIVATE ggml)
++
++set(DCVC_RUNTIME_TEST llama-mage-dcvc-runtime-test)
++add_executable(${DCVC_RUNTIME_TEST} mage-dcvc-runtime-test.cpp mage-dcvc-runtime.cpp mage-dcvc-primitives.cpp)
++target_compile_features(${DCVC_RUNTIME_TEST} PRIVATE cxx_std_17)
++target_link_libraries(${DCVC_RUNTIME_TEST} PRIVATE ggml)
+diff --git a/examples/mage-codec-stream/DCVC_RT_NATIVE_PORT.md b/examples/mage-codec-stream/DCVC_RT_NATIVE_PORT.md
+new file mode 100644
+index 000000000..f7f3a5211
+--- /dev/null
++++ b/examples/mage-codec-stream/DCVC_RT_NATIVE_PORT.md
+@@ -0,0 +1,91 @@
++# DCVC-RT native port contract
++
++This document is an implementation contract for the Mage-VL DCVC-RT bitmap
++path.  The native path must reproduce `neural_codec/dcvc_rt_engine.py`; it is
++not allowed to invoke Python/PyTorch or substitute optical flow, HEVC bitcost,
++or another proxy.
++
++## Fixed model contract
++
++- Input: RGB uint8, converted to full-range BT.709 YCbCr in `[0, 1]`.
++- Spatial padding: replicate right/bottom to a multiple of 64.
++- Latent patch grid: one bitmap value per 16x16 input region.
++- Mage defaults: QP I/P 42, intra period -1, reset interval 64.
++- Intra checkpoint: 407 tensors / 45,651,314 parameters.
++- Inter checkpoint: 341 tensors / 20,691,456 parameters.
++- Bitmap: sum of Gaussian `-log2(P(q-0.5 < X < q+0.5))` over latent channels;
++  sigma is clamped to `[0.11, 16]`. Hyperprior-z bits are intentionally omitted,
++  matching Microsoft's Mage integration.
++
++## Native block mapping
++
++| PyTorch operation | Native ggml implementation |
++|---|---|
++| `Conv2d` 1x1/2x2/3x3 | `ggml_conv_2d` |
++| grouped 3x3 depthwise conv | `ggml_conv_2d_dw` |
++| `PixelUnshuffle(8)` | reshape + permute + contiguous reshape |
++| `PixelShuffle(2/8)` | reshape + permute + contiguous reshape |
++| `SubpelConv2x` | conv2d producing 4C channels + PixelShuffle(2) |
++| replicate padding | explicit native replicate-pad op/helper |
++| `WSiLU(x)` | `x * sigmoid(4*x)` |
++| channel concat/chunk | `ggml_concat` / tensor views |
++| clamp, reciprocal, round | ggml elementwise ops; rounding must match PyTorch |
++| 2x/4x checkerboard masks | deterministic generated F16/F32 tensors |
++| Gaussian bit cost | dedicated native unary/binary graph op using the existing
++  A&S erf approximation (maximum erf error about 1.5e-7) |
++
++`DepthConvBlock` order is adaptor (optional), 1x1, WSiLU, depthwise 3x3,
++1x1, residual, FFN 1x1, WSiLU+channel-half-add, FFN 1x1, residual, optional
++second shortcut, optional quant-step multiply.  Operator fusion is permitted
++only after the unfused graph passes the reference fixture.
++
++## Stateful sequence behavior
++
++Frame 0 uses the intra graph and seeds the inter DPB with reconstructed
++`x_hat`. P frames use the feature adaptor schedule `[0,1,0,2,0,2,0,2]` and
++`shift_qp`. Only one DPB entry is retained. At frame indices where
++`frame_idx % reset_interval == 1`, compute the bitmap without mutating DPB,
++prepare the intra feature adaptor from the last QP, then encode again to store
++the reference feature. This deliberate double pass must not be optimized away.
++
++Execute every frame as a separate ggml graph and copy its reconstructed frame
++or feature into a persistent DPB buffer before releasing the temporary graph.
++Do not represent successive frames as sibling branches of one graph: that does
++not reproduce streaming lifetimes and can alias large convolution workspaces.
++
++## Correctness gates
++
++The canonical fixture is
++`benchmarks/reference/dcvc_rt_fp32_64x64_qp42/` in the surrounding project.
++It contains three deterministic RGB frames and FP32 bitmap references (one I,
++two P). Required gates, in order:
++
++1. GGUF tensor names, shapes, counts, and component metadata match.
++2. Every F16 tensor round-trips exactly after source FP32 -> F16 conversion.
++3. Intermediate outputs pass per-block comparisons before whole-frame tests.
++4. Final bitmap comparison reports MAE, RMSE, maximum error, Pearson correlation,
++   Spearman rank correlation, and top-k patch overlap.
++5. Canvas patch positions generated from native bitmaps match the reference
++   selection. Any mismatch must be explained and quality-tested before release.
++6. Run on CPU first, then Vulkan0 with `GGML_VK_VISIBLE_DEVICES=0`; Vulkan1 is
++   outside the project test allocation.
++
++F16 storage is the baseline. DCVC quantization is a separate future experiment
++and must never silently alter the Mage backbone or Mage-ViT quantization.
++
++## Native validation status (2026-08-13)
++
++The stateful I/P graph, including Microsoft's deliberate two-pass reset at
++frame 65 for the default interval 64, runs natively on Vulkan. A deterministic
++66-frame F16-reference sequence completed on Radeon AI PRO R9700 with all
++frames present; bitmap relative-L2 error averaged 2.45% (maximum 5.75%), and
++the reset frame measured 1.10%. The same implementation processed a 240-frame
++H.264 MP4 through `llama-mage-codec-stream` in 9.42 seconds (25.5 fps), including
++FFmpeg decode, DCVC bitmap generation and canvas construction. No Python,
++PyTorch, Transformers, tensor dequantization or duplicate model allocation was
++used in either native run.
++
++The measured numbers are an implementation-validation baseline, not a claim
++that every Vulkan driver or resolution sustains 25 fps. DCVC work scales with
++the padded frame area, and the full Mage-ViT/backbone response path adds its own
++latency.
+diff --git a/examples/mage-codec-stream/mage-codec-canvas.cpp b/examples/mage-codec-stream/mage-codec-canvas.cpp
+new file mode 100644
+index 000000000..be1d3312c
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-codec-canvas.cpp
+@@ -0,0 +1,137 @@
++#include "mage-codec-canvas.h"
++
++extern "C" {
++#include <libavutil/pixfmt.h>
++#include <libswscale/swscale.h>
++}
++
++#include <algorithm>
++#include <cmath>
++#include <climits>
++#include <limits>
++#include <stdexcept>
++
++namespace {
++struct geometry { int height, width, hb, wb; };
++
++geometry official_geometry(int height, int width, int factor, int max_pixels) {
++    if (height <= 0 || width <= 0 || factor <= 0 || max_pixels <= 0)
++        throw std::invalid_argument("invalid codec canvas geometry");
++    int rh = static_cast<int>(std::round(static_cast<double>(height) / factor)) * factor;
++    int rw = static_cast<int>(std::round(static_cast<double>(width) / factor)) * factor;
++    const double area = static_cast<double>(height) * width;
++    if (area > max_pixels) {
++        const double beta = std::sqrt(area / max_pixels);
++        rh = static_cast<int>(std::floor((height / beta) / factor)) * factor;
++        rw = static_cast<int>(std::floor((width  / beta) / factor)) * factor;
++    }
++    rh = std::max(factor, rh); rw = std::max(factor, rw);
++    return {rh, rw, rh / 16, rw / 16};
++}
++
++float percentile99(std::vector<float> values) {
++    if (values.empty()) return 1.0f;
++    std::sort(values.begin(), values.end());
++    // NumPy's default percentile method is linear interpolation at (N-1)*q.
++    const double rank = (values.size() - 1) * 0.99;
++    const size_t lo = static_cast<size_t>(std::floor(rank));
++    const size_t hi = static_cast<size_t>(std::ceil(rank));
++    const double fraction = rank - lo;
++    return std::max(1e-6f, static_cast<float>(values[lo] * (1.0-fraction) + values[hi] * fraction));
++}
++
++struct prepared_frame {
++    int64_t index;
++    int32_t timeline_id;
++    std::vector<uint8_t> rgb;
++    std::vector<float> block_scores;
++};
++
++prepared_frame prepare(const mage_codec_frame & frame, const geometry & g,
++                       int block_size, float timeline_fps) {
++    const double ticks = std::max(0.0, frame.seconds) * timeline_fps;
++    prepared_frame out {frame.index,
++        static_cast<int32_t>(std::min<double>(INT32_MAX, std::llround(ticks))), {}, {}};
++    out.rgb.resize(static_cast<size_t>(g.width) * g.height * 3);
++    SwsContext * scaler = sws_getContext(frame.width, frame.height, AV_PIX_FMT_RGB24,
++        g.width, g.height, AV_PIX_FMT_RGB24, SWS_AREA, nullptr, nullptr, nullptr);
++    if (!scaler) throw std::runtime_error("create official-geometry RGB scaler failed");
++    const uint8_t * src[] = {frame.rgb.data()}; int src_stride[] = {frame.width*3};
++    uint8_t * dst[] = {out.rgb.data()}; int dst_stride[] = {g.width*3};
++    const int rows = sws_scale(scaler,src,src_stride,0,frame.height,dst,dst_stride); sws_freeContext(scaler);
++    if (rows != g.height) throw std::runtime_error("official-geometry RGB resize failed");
++
++    // Keep the decoder stride in the score image. The Microsoft H.264 export
++    // exposes a 61-column map for 60 visible macroblocks and the selector feeds
++    // that complete ndarray to percentile/resize. HEVC normally has no padding.
++    const int score_width=frame.bitcost_stride;
++    std::vector<float> values; values.reserve(static_cast<size_t>(score_width)*frame.bitcost_height);
++    for(int y=0;y<frame.bitcost_height;++y)for(int x=0;x<score_width;++x)
++        values.push_back(std::log1p(static_cast<float>(std::max(0,frame.bitcost[y*frame.bitcost_stride+x]))));
++    const float norm=percentile99(values);
++    const int blocks_h=g.hb/block_size, blocks_w=g.wb/block_size;
++    out.block_scores.assign(static_cast<size_t>(blocks_h)*blocks_w,0.0f);
++    // Equivalent to cv2.resize(..., INTER_NEAREST), patch sum, then block sum.
++    for(int py=0;py<g.height;++py){
++        const int sy=std::min(frame.bitcost_height-1,py*frame.bitcost_height/g.height);
++        const int br=(py/16)/block_size;
++        for(int px=0;px<g.width;++px){
++            const int sx=std::min(score_width-1,px*score_width/g.width);
++            const int bc=(px/16)/block_size;
++            out.block_scores[static_cast<size_t>(br)*blocks_w+bc] += std::min(1.0f,values[static_cast<size_t>(sy)*score_width+sx]/norm);
++        }
++    }
++    return out;
++}
++
++struct candidate { size_t frame; int br, bc; float score; };
++}
++
++mage_codec_canvas_bundle mage_codec_make_canvases(
++        const std::vector<mage_codec_frame> & frames,
++        const mage_codec_canvas_params & params) {
++    if(frames.empty())throw std::invalid_argument("cannot assemble an empty codec frame group");
++    if(params.patch!=16||params.merge<=0||params.canvases<=0||params.max_pixels<=0)
++        throw std::invalid_argument("invalid native canvas parameters");
++    if(!std::isfinite(params.timeline_fps)||params.timeline_fps<=0)throw std::invalid_argument("invalid native timeline clock");
++    const int block=params.merge;
++    const geometry g=official_geometry(frames[0].height,frames[0].width,params.patch*block,params.max_pixels);
++    if(g.hb%block||g.wb%block)throw std::runtime_error("prepared grid is not block aligned");
++    const int patches_per_canvas=g.hb*g.wb;
++    const int blocks_per_canvas=(g.hb/block)*(g.wb/block);
++    const int block_budget=std::max(0,(params.canvases*patches_per_canvas-patches_per_canvas)/(block*block));
++    std::vector<prepared_frame> prepared;prepared.reserve(frames.size());
++    for(const auto&frame:frames)prepared.push_back(prepare(frame,g,block,params.timeline_fps));
++
++    std::vector<candidate> candidates;
++    for(size_t f=1;f<prepared.size();++f)for(int br=0;br<g.hb/block;++br)for(int bc=0;bc<g.wb/block;++bc)
++        candidates.push_back({f,br,bc,prepared[f].block_scores[static_cast<size_t>(br)*(g.wb/block)+bc]});
++    std::stable_sort(candidates.begin(),candidates.end(),[](const candidate&a,const candidate&b){return a.score>b.score;});
++    if(candidates.size()>static_cast<size_t>(block_budget))candidates.resize(block_budget);
++    std::stable_sort(candidates.begin(),candidates.end(),[&](const candidate&a,const candidate&b){
++        if(prepared[a.frame].index!=prepared[b.frame].index)return prepared[a.frame].index<prepared[b.frame].index;
++        if(a.br!=b.br)return a.br<b.br;
++        return a.bc<b.bc;});
++
++    std::vector<candidate> blocks;blocks.reserve(params.canvases*blocks_per_canvas);
++    for(int br=0;br<g.hb/block;++br)for(int bc=0;bc<g.wb/block;++bc)
++        blocks.push_back({0,br,bc,std::numeric_limits<float>::infinity()});
++    blocks.insert(blocks.end(),candidates.begin(),candidates.end());
++
++    mage_codec_canvas_bundle result;result.canvas_width=g.width;result.canvas_height=g.height;
++    result.canvases_rgb.assign(params.canvases,std::vector<uint8_t>(static_cast<size_t>(g.width)*g.height*3,0));
++    result.patch_positions.assign(static_cast<size_t>(params.canvases)*patches_per_canvas*3,-1);
++    for(size_t bi=0;bi<blocks.size()&&bi<static_cast<size_t>(params.canvases*blocks_per_canvas);++bi){
++        const int canvas=bi/blocks_per_canvas;const int slot=bi%blocks_per_canvas;
++        const int dbr=slot/(g.wb/block),dbc=slot%(g.wb/block);const auto&pick=blocks[bi];
++        for(int dy=0;dy<block;++dy)for(int dx=0;dx<block;++dx){
++            const int sph=pick.br*block+dy,spw=pick.bc*block+dx,dph=dbr*block+dy,dpw=dbc*block+dx;
++            for(int y=0;y<params.patch;++y)
++                std::copy_n(prepared[pick.frame].rgb.data()+(static_cast<size_t>(sph*params.patch+y)*g.width+spw*params.patch)*3,
++                    params.patch*3,result.canvases_rgb[canvas].data()+(static_cast<size_t>(dph*params.patch+y)*g.width+dpw*params.patch)*3);
++            const size_t pos=(static_cast<size_t>(canvas)*patches_per_canvas+dph*g.wb+dpw)*3;
++            result.patch_positions[pos]=prepared[pick.frame].timeline_id;result.patch_positions[pos+1]=sph;result.patch_positions[pos+2]=spw;
++        }
++    }
++    return result;
++}
+diff --git a/examples/mage-codec-stream/mage-codec-canvas.h b/examples/mage-codec-stream/mage-codec-canvas.h
+new file mode 100644
+index 000000000..ec88fa2fe
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-codec-canvas.h
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include "mage-codec-decoder.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++struct mage_codec_canvas_bundle {
++    int canvas_width = 0;
++    int canvas_height = 0;
++    std::vector<std::vector<uint8_t>> canvases_rgb;
++    // Raster-aligned [source_frame, source_patch_y, source_patch_x].
++    std::vector<int32_t> patch_positions;
++};
++
++struct mage_codec_canvas_params {
++    int patch = 16;
++    int merge = 2;
++    int canvases = 4;
++    int max_pixels = 150000;
++    // Position time IDs are derived from PTS on this fixed clock, avoiding
++    // drift for variable-frame-rate and long-running live inputs.
++    float timeline_fps = 1000.0f;
++};
++
++// Native implementation of the release canvas contract: preserve the first
++// frame, rank subsequent 2x2-patch blocks by codec bitcost, time-sort selected
++// blocks, and pack them into the exact raster position layout consumed by
++// Mage-ViT.
++mage_codec_canvas_bundle mage_codec_make_canvases(
++        const std::vector<mage_codec_frame> & frames,
++        const mage_codec_canvas_params & params = {});
+diff --git a/examples/mage-codec-stream/mage-codec-decoder.cpp b/examples/mage-codec-stream/mage-codec-decoder.cpp
+new file mode 100644
+index 000000000..0abe1b4e5
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-codec-decoder.cpp
+@@ -0,0 +1,175 @@
++#include "mage-codec-decoder.h"
++
++extern "C" {
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/error.h>
++#include <libavutil/frame.h>
++#if __has_include(<libavutil/mage_bitcost.h>)
++#include <libavutil/mage_bitcost.h>
++#define MAGE_HAS_FFMPEG_BITCOST 1
++#else
++#define MAGE_HAS_FFMPEG_BITCOST 0
++#endif
++#include <libswscale/swscale.h>
++}
++
++#include <algorithm>
++#include <cstdlib>
++#include <stdexcept>
++
++static std::runtime_error ffmpeg_error(const char * operation, int code) {
++    char text[AV_ERROR_MAX_STRING_SIZE] = {};
++    av_strerror(code, text, sizeof(text));
++    return std::runtime_error(std::string(operation) + ": " + text);
++}
++
++struct mage_codec_decoder::impl {
++    AVFormatContext * format = nullptr;
++    AVCodecContext * codec = nullptr;
++    AVPacket * packet = nullptr;
++    AVFrame * frame = nullptr;
++    SwsContext * sws = nullptr;
++    int stream = -1;
++    int64_t frame_index = 0;
++    bool input_eof = false;
++    bool sent_flush = false;
++    bool require_codec_bitcost = true;
++
++    ~impl() {
++        sws_freeContext(sws);
++        av_frame_free(&frame);
++        av_packet_free(&packet);
++        avcodec_free_context(&codec);
++        avformat_close_input(&format);
++    }
++
++    void export_frame(mage_codec_frame & out) {
++#if MAGE_HAS_FFMPEG_BITCOST
++        AVFrameSideData * side = av_frame_get_side_data(frame, AV_FRAME_DATA_MAGE_BITCOST);
++        if (!side || side->size < sizeof(AVMageBitCostHeader)) {
++            throw std::runtime_error("patched decoder did not export Mage bitcost side-data");
++        }
++        auto * header = reinterpret_cast<const AVMageBitCostHeader *>(side->data);
++        if (header->magic != AV_MAGE_BITCOST_MAGIC || header->version != 1 ||
++                header->grid_width == 0 || header->grid_height == 0 ||
++                header->stride < header->grid_width) {
++            throw std::runtime_error("invalid Mage bitcost side-data");
++        }
++        const size_t stored = static_cast<size_t>(header->stride) * header->grid_height;
++        if (sizeof(*header) + stored * sizeof(int32_t) > side->size) {
++            throw std::runtime_error("truncated Mage bitcost side-data");
++        }
++
++        out = {};
++        out.index = frame_index++;
++        out.pts = frame->best_effort_timestamp;
++        out.seconds = out.pts == AV_NOPTS_VALUE ? 0.0 :
++            out.pts * av_q2d(format->streams[stream]->time_base);
++        out.width = frame->width;
++        out.height = frame->height;
++        out.bitcost_width = static_cast<int>(header->grid_width);
++        out.bitcost_height = static_cast<int>(header->grid_height);
++        out.bitcost_stride = static_cast<int>(header->stride);
++        out.bitcost_block_size = header->codec == AV_MAGE_BITCOST_HEVC_CTU ? 64 : 16;
++        out.codec = header->codec == AV_MAGE_BITCOST_HEVC_CTU ? "hevc" : "h264";
++        const int32_t * values = av_mage_bitcost_values_const(header);
++        out.bitcost.assign(values, values + stored);
++#else
++        if (require_codec_bitcost) {
++            throw std::runtime_error("this build uses stock FFmpeg without Mage codec-bitcost; enable native DCVC-RT or install the patched FFmpeg decoder");
++        }
++        out = {};
++        out.index = frame_index++;
++        out.pts = frame->best_effort_timestamp;
++        out.seconds = out.pts == AV_NOPTS_VALUE ? 0.0 : out.pts * av_q2d(format->streams[stream]->time_base);
++        out.width = frame->width;
++        out.height = frame->height;
++        if (!require_codec_bitcost) {
++            int max_height = 0;
++            if (const char * value = std::getenv("MAGE_DCVC_MAX_HEIGHT")) {
++                max_height = std::max(0, std::atoi(value));
++            }
++            if (max_height > 0 && out.height > max_height) {
++                out.width = std::max(2, static_cast<int>(std::lround(
++                    static_cast<double>(out.width) * max_height / out.height)) & ~1);
++                out.height = max_height & ~1;
++            }
++        }
++        out.codec = "dcvc-input";
++#endif
++
++        out.rgb.resize(static_cast<size_t>(out.width) * out.height * 3);
++        sws = sws_getCachedContext(sws, frame->width, frame->height,
++                static_cast<AVPixelFormat>(frame->format), out.width, out.height,
++                AV_PIX_FMT_RGB24, SWS_BILINEAR, nullptr, nullptr, nullptr);
++        if (!sws) {
++            throw std::runtime_error("failed to create FFmpeg RGB converter");
++        }
++        uint8_t * dst[] = { out.rgb.data() };
++        int stride[] = { out.width * 3 };
++        if (sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dst, stride) != out.height) {
++            throw std::runtime_error("failed to convert decoded frame to RGB");
++        }
++    }
++};
++
++mage_codec_decoder::mage_codec_decoder(const std::string & source, int threads,
++                                       bool require_codec_bitcost)
++    : pimpl(new impl) {
++    pimpl->require_codec_bitcost = require_codec_bitcost;
++    int ret = avformat_open_input(&pimpl->format, source.c_str(), nullptr, nullptr);
++    if (ret < 0) throw ffmpeg_error("open stream", ret);
++    ret = avformat_find_stream_info(pimpl->format, nullptr);
++    if (ret < 0) throw ffmpeg_error("read stream metadata", ret);
++    const AVCodec * decoder = nullptr;
++    ret = av_find_best_stream(pimpl->format, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
++    if (ret < 0) throw ffmpeg_error("find video stream", ret);
++    pimpl->stream = ret;
++    pimpl->codec = avcodec_alloc_context3(decoder);
++    if (!pimpl->codec) throw std::runtime_error("allocate codec context: out of memory");
++    ret = avcodec_parameters_to_context(pimpl->codec, pimpl->format->streams[pimpl->stream]->codecpar);
++    if (ret < 0) throw ffmpeg_error("copy codec parameters", ret);
++    pimpl->codec->thread_count = std::max(1, threads);
++    // Slice threading preserves one bitcost slot per independently decoded block.
++    pimpl->codec->thread_type = FF_THREAD_SLICE;
++    ret = avcodec_open2(pimpl->codec, decoder, nullptr);
++    if (ret < 0) throw ffmpeg_error("open video decoder", ret);
++    pimpl->packet = av_packet_alloc();
++    pimpl->frame = av_frame_alloc();
++    if (!pimpl->packet || !pimpl->frame) throw std::runtime_error("allocate decode buffers: out of memory");
++}
++
++mage_codec_decoder::~mage_codec_decoder() = default;
++
++bool mage_codec_decoder::next(mage_codec_frame & output) {
++    for (;;) {
++        int ret = avcodec_receive_frame(pimpl->codec, pimpl->frame);
++        if (ret == 0) {
++            pimpl->export_frame(output);
++            av_frame_unref(pimpl->frame);
++            return true;
++        }
++        if (ret == AVERROR_EOF) return false;
++        if (ret != AVERROR(EAGAIN)) throw ffmpeg_error("decode frame", ret);
++
++        if (!pimpl->input_eof) {
++            ret = av_read_frame(pimpl->format, pimpl->packet);
++            if (ret >= 0) {
++                if (pimpl->packet->stream_index == pimpl->stream) {
++                    ret = avcodec_send_packet(pimpl->codec, pimpl->packet);
++                }
++                av_packet_unref(pimpl->packet);
++                if (ret < 0 && ret != AVERROR(EAGAIN)) throw ffmpeg_error("submit video packet", ret);
++                continue;
++            }
++            if (ret != AVERROR_EOF) throw ffmpeg_error("read stream packet", ret);
++            pimpl->input_eof = true;
++        }
++        if (!pimpl->sent_flush) {
++            ret = avcodec_send_packet(pimpl->codec, nullptr);
++            if (ret < 0 && ret != AVERROR_EOF) throw ffmpeg_error("flush video decoder", ret);
++            pimpl->sent_flush = true;
++        }
++    }
++}
+diff --git a/examples/mage-codec-stream/mage-codec-decoder.h b/examples/mage-codec-stream/mage-codec-decoder.h
+new file mode 100644
+index 000000000..5452ada12
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-codec-decoder.h
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++struct mage_codec_frame {
++    int64_t index = 0;
++    int64_t pts = 0;
++    double seconds = 0.0;
++    int width = 0;
++    int height = 0;
++    int bitcost_width = 0;
++    int bitcost_height = 0;
++    int bitcost_stride = 0;
++    int bitcost_block_size = 0;
++    std::string codec;
++    std::vector<uint8_t> rgb;
++    std::vector<int32_t> bitcost;
++};
++
++// Stateful codec-native input.  The demuxer and decoder are opened once and
++// retain their H.264/HEVC reference pictures and entropy state across calls.
++class mage_codec_decoder {
++public:
++    explicit mage_codec_decoder(const std::string & source, int threads = 1,
++                                bool require_codec_bitcost = true);
++    ~mage_codec_decoder();
++    mage_codec_decoder(const mage_codec_decoder &) = delete;
++    mage_codec_decoder & operator=(const mage_codec_decoder &) = delete;
++
++    // Returns false only after clean end-of-stream. Throws on decode errors.
++    bool next(mage_codec_frame & output);
++
++private:
++    struct impl;
++    std::unique_ptr<impl> pimpl;
++};
+diff --git a/examples/mage-codec-stream/mage-codec-stream.cpp b/examples/mage-codec-stream/mage-codec-stream.cpp
+new file mode 100644
+index 000000000..4e12114f2
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-codec-stream.cpp
+@@ -0,0 +1,350 @@
++#include "mage-codec-decoder.h"
++#include "mage-codec-canvas.h"
++#include "mage-dcvc-runtime.h"
++#include "mtmd.h"
++#include "mtmd-helper.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <cstdio>
++#include <exception>
++#include <stdexcept>
++#include <map>
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <functional>
++#include <chrono>
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++struct queued_group {
++    int index = 0;
++    std::vector<mage_codec_frame> frames;
++    std::chrono::steady_clock::time_point queued_at;
++};
++
++class group_queue {
++public:
++    group_queue(size_t capacity_, bool drop_oldest_) : capacity(capacity_), drop_oldest(drop_oldest_) {}
++    bool push(queued_group group) {
++        std::unique_lock<std::mutex> lock(mutex);
++        if (drop_oldest && queue.size() >= capacity) { queue.pop_front(); ++dropped; }
++        else ready.wait(lock,[&]{return queue.size()<capacity||closed;});
++        if(closed)return false;
++        queue.push_back(std::move(group));
++        peak.store(std::max(peak.load(),queue.size()));ready.notify_all();return true;
++    }
++    bool pop(queued_group & group) {
++        std::unique_lock<std::mutex> lock(mutex);ready.wait(lock,[&]{return !queue.empty()||closed;});
++        if(queue.empty())return false;
++        group=std::move(queue.front());queue.pop_front();ready.notify_all();return true;
++    }
++    void finish(std::exception_ptr error_={}) { std::lock_guard<std::mutex> lock(mutex);error=error_;closed=true;ready.notify_all(); }
++    void rethrow() { if(error)std::rethrow_exception(error); }
++    size_t dropped_count()const{return dropped.load();} size_t peak_depth()const{return peak.load();}
++private:
++    size_t capacity;bool drop_oldest;std::deque<queued_group> queue;mutable std::mutex mutex;std::condition_variable ready;bool closed=false;std::exception_ptr error;std::atomic<size_t>dropped{0},peak{0};
++};
++
++struct vision_result {
++    size_t tokens = 0;
++    std::vector<int32_t> frames;
++    std::vector<double> seconds;
++    std::vector<float> means;
++    std::string answer;
++    double generation_ms = 0;
++};
++
++static std::string token_piece(const llama_vocab * vocab, llama_token token) {
++    char small[256]; int n = llama_token_to_piece(vocab, token, small, sizeof(small), 0, true);
++    if (n >= 0) return std::string(small, n);
++    std::string result(static_cast<size_t>(-n), '\0');
++    n = llama_token_to_piece(vocab, token, result.data(), result.size(), 0, true);
++    result.resize(std::max(0, n)); return result;
++}
++
++static std::string json_escape(const std::string & input) {
++    std::string out; out.reserve(input.size()+16);
++    for (unsigned char c : input) {
++        switch (c) { case '\\': out += "\\\\"; break; case '"': out += "\\\""; break;
++            case '\n': out += "\\n"; break; case '\r': out += "\\r"; break; case '\t': out += "\\t"; break;
++            default: if (c >= 0x20) out += static_cast<char>(c); }
++    }
++    return out;
++}
++
++struct epfe_session {
++    llama_model * model;
++    llama_context * context = nullptr;
++    llama_pos position = 0;
++    int capacity = 4096;
++    int retain = 2048;
++    std::vector<float> history;
++    explicit epfe_session(llama_model * model_) : model(model_) {
++        if(const char*e=std::getenv("MAGE_EPFE_CTX"))capacity=std::max(256,std::atoi(e));
++        retain=capacity/2;
++        reset();
++    }
++    void reset() {
++        llama_free(context);
++        auto params = llama_context_default_params();
++        params.n_ctx = capacity; params.n_batch = params.n_ubatch = 1024; params.embeddings = true;
++        context = llama_init_from_model(model, params);
++        if (!context) throw std::runtime_error("create persistent EPFE context failed");
++        position=0;
++    }
++    ~epfe_session() { llama_free(context); }
++    std::vector<float> push(const std::vector<float> & input, int count) {
++        constexpr int width = 2560;
++        if(count<=0||count>capacity)throw std::runtime_error("invalid EPFE input length");
++        if(position+count>capacity){
++            const int kept=std::min<int>(retain,history.size()/width);std::vector<float> tail;
++            if(kept>0)tail.assign(history.end()-static_cast<ptrdiff_t>(kept)*width,history.end());
++            reset();history.clear();if(kept>0)(void)push(tail,kept);
++        }
++        std::vector<float> output(static_cast<size_t>(count) * width);
++        auto batch = llama_batch_init(count, width, 1); batch.n_tokens = count;
++        for (int i = 0; i < count; ++i) {
++            std::copy_n(input.data() + static_cast<size_t>(i) * width, width,
++                        batch.embd + static_cast<size_t>(i) * width);
++            batch.pos[i] = position + i; batch.n_seq_id[i] = 1; batch.seq_id[i][0] = 0; batch.logits[i] = 1;
++        }
++        if (llama_decode(context, batch)) throw std::runtime_error("persistent EPFE decode failed");
++        for (int i = 0; i < count; ++i) std::copy_n(llama_get_embeddings_ith(context, i), width,
++                                                     output.data() + static_cast<size_t>(i) * width);
++        position += count; llama_batch_free(batch);
++        history.insert(history.end(),input.begin(),input.end());
++        const size_t limit=static_cast<size_t>(retain)*width;if(history.size()>limit)history.erase(history.begin(),history.end()-limit);
++        return output;
++    }
++};
++
++static std::vector<float> classify(llama_model * model, const std::vector<float> & input, int count) {
++    constexpr int width = 2560;
++    auto params = llama_context_default_params();
++    params.n_ctx = std::max(128, count * 2); params.n_batch = params.n_ubatch = count * 2; params.n_seq_max = count;
++    std::unique_ptr<llama_context, decltype(&llama_free)> context(llama_init_from_model(model, params), llama_free);
++    if (!context) throw std::runtime_error("create StreamMind classifier context failed");
++    std::vector<llama_token> token(count * 2, 0); std::vector<float> embedding(static_cast<size_t>(count) * 2 * width, 0);
++    std::vector<llama_pos> pos(count * 2); std::vector<int32_t> nseq(count * 2, 1);
++    std::vector<llama_seq_id> ids(count * 2); std::vector<llama_seq_id *> seq(count * 2); std::vector<int8_t> logits(count * 2, 0);
++    for (int i = 0; i < count; ++i) {
++        token[2*i] = LLAMA_TOKEN_NULL; std::copy_n(input.data() + static_cast<size_t>(i)*width, width, embedding.data() + static_cast<size_t>(2*i)*width);
++        pos[2*i]=0;pos[2*i+1]=1;ids[2*i]=ids[2*i+1]=i;seq[2*i]=&ids[2*i];seq[2*i+1]=&ids[2*i+1];logits[2*i]=1;
++    }
++    llama_batch batch { count*2, token.data(), embedding.data(), pos.data(), nseq.data(), seq.data(), logits.data() };
++    if (llama_decode(context.get(), batch)) throw std::runtime_error("StreamMind classifier decode failed");
++    std::vector<float> output(static_cast<size_t>(count)*2);
++    for (int i=0;i<count;++i) std::copy_n(llama_get_logits_ith(context.get(),2*i),2,output.data()+static_cast<size_t>(i)*2);
++    return output;
++}
++
++static mtmd_bitmap * make_mtmd_bundle(const mage_codec_canvas_bundle & bundle, float fps) {
++    std::vector<mtmd_bitmap *> owned;
++    std::vector<const mtmd_bitmap *> views;
++    for (const auto & rgb : bundle.canvases_rgb) {
++        auto * bitmap = mtmd_bitmap_init(bundle.canvas_width, bundle.canvas_height, rgb.data());
++        if (!bitmap) throw std::runtime_error("create in-memory Mage canvas failed");
++        owned.push_back(bitmap);
++        views.push_back(bitmap);
++    }
++    mtmd_bitmap * media = mtmd_bitmap_init_mage_codec(
++        views.size(), views.data(), bundle.patch_positions.size() / 3,
++        bundle.patch_positions.data(), fps);
++    for (auto * bitmap : owned) mtmd_bitmap_free(bitmap);
++    if (!media || !mtmd_bitmap_is_mage_codec(media)) {
++        mtmd_bitmap_free(media);
++        throw std::runtime_error("construct in-memory Mage codec media failed");
++    }
++    return media;
++}
++
++static void dump_bundle(const mage_codec_canvas_bundle & bundle, int group_index) {
++    const char * directory=std::getenv("MAGE_DUMP_CANVAS_DIR");if(!directory)return;
++    for(size_t i=0;i<bundle.canvases_rgb.size();++i){
++        const std::string path=std::string(directory)+"/group"+std::to_string(group_index)+"-canvas"+std::to_string(i)+".ppm";
++        std::ofstream out(path,std::ios::binary);out<<"P6\n"<<bundle.canvas_width<<" "<<bundle.canvas_height<<"\n255\n";
++        out.write(reinterpret_cast<const char*>(bundle.canvases_rgb[i].data()),bundle.canvases_rgb[i].size());
++    }
++    const std::string positions=std::string(directory)+"/group"+std::to_string(group_index)+"-positions.i32";
++    std::ofstream pos(positions,std::ios::binary);pos.write(reinterpret_cast<const char*>(bundle.patch_positions.data()),bundle.patch_positions.size()*sizeof(int32_t));
++}
++
++static vision_result encode_mtmd_bundle(mtmd_context * vision, llama_model * backbone,
++                                        mtmd_bitmap * media, const std::string & user_prompt,
++                                        const std::function<bool(const vision_result &)> & should_generate = {}) {
++    mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
++    const std::string prompt = "<|im_start|>user\n" + std::string(mtmd_get_marker(vision)) +
++        "\n" + user_prompt + "<|im_end|>\n<|im_start|>assistant\n";
++    mtmd_input_text text { prompt.data(), prompt.size(), false, true };
++    const mtmd_bitmap * bitmaps[] = { media };
++    if (mtmd_tokenize(vision, chunks.get(), &text, bitmaps, 1))
++        throw std::runtime_error("tokenize native codec canvases failed");
++    vision_result result;
++    std::map<int32_t, std::pair<std::vector<double>, size_t>> sums;
++    std::map<int32_t, double> timestamps;
++    mtmd::batch_ptr batch(mtmd_batch_init(vision));
++    for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
++        auto * chunk = mtmd_input_chunks_get(chunks.get(), i);
++        if (mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_IMAGE) continue;
++        if (mtmd_batch_add_chunk(batch.get(), chunk))
++            throw std::runtime_error("native codec vision batch exceeds configured token budget");
++        result.tokens += mtmd_input_chunk_get_n_tokens(chunk);
++    }
++    if (mtmd_batch_encode(batch.get())) throw std::runtime_error("native Mage-ViT encode failed");
++    for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
++        auto * chunk = mtmd_input_chunks_get(chunks.get(), i);
++        if (mtmd_input_chunk_get_type(chunk) != MTMD_INPUT_CHUNK_TYPE_IMAGE) continue;
++        int32_t frame = -1; double seconds = 0;
++        if (!mtmd_input_chunk_get_mage_timestamp_frame(chunk, &frame)) continue;
++        mtmd_input_chunk_get_mage_timestamp_seconds(chunk, &seconds);
++        const size_t nt = mtmd_input_chunk_get_n_tokens(chunk); float * embedding = mtmd_batch_get_output_embd(batch.get(), chunk);
++        auto & sum = sums[frame]; if (sum.first.empty()) sum.first.assign(2560, 0.0); sum.second += nt; timestamps[frame] = seconds;
++        for (size_t t=0;t<nt;++t) for (int d=0;d<2560;++d) sum.first[d] += embedding[t*2560+d];
++    }
++    for (auto & item : sums) {
++        result.frames.push_back(item.first); result.seconds.push_back(timestamps[item.first]);
++        for (double value : item.second.first) result.means.push_back(static_cast<float>(value/item.second.second));
++    }
++    if (!user_prompt.empty() && (!should_generate || should_generate(result))) {
++        const auto generation_started=std::chrono::steady_clock::now();
++        auto params = llama_context_default_params(); params.n_ctx=16384;params.n_batch=2048;params.n_ubatch=512;
++        std::unique_ptr<llama_context, decltype(&llama_free)> context(llama_init_from_model(backbone,params),llama_free);
++        if (!context) throw std::runtime_error("create response context failed");
++        llama_pos position=0; const size_t n=mtmd_input_chunks_size(chunks.get());
++        for(size_t i=0;i<n;++i){auto *chunk=mtmd_input_chunks_get(chunks.get(),i);int rc;
++            if(mtmd_input_chunk_get_type(chunk)==MTMD_INPUT_CHUNK_TYPE_TEXT)
++                rc=mtmd_helper_eval_chunk_single(vision,context.get(),chunk,position,0,2048,i+1==n,&position);
++            else rc=mtmd_helper_decode_image_chunk(vision,context.get(),chunk,mtmd_batch_get_output_embd(batch.get(),chunk),position,0,2048,&position,nullptr,nullptr);
++            if(rc)throw std::runtime_error("native response prefill failed");}
++        std::unique_ptr<llama_sampler,decltype(&llama_sampler_free)> sampler(llama_sampler_init_greedy(),llama_sampler_free);
++        const llama_vocab *vocab=llama_model_get_vocab(backbone);int max_tokens=64;if(const char*e=std::getenv("MAGE_MAX_TOKENS"))max_tokens=std::max(1,std::atoi(e));
++        for(int i=0;i<max_tokens;++i){llama_token token=llama_sampler_sample(sampler.get(),context.get(),-1);llama_sampler_accept(sampler.get(),token);if(llama_vocab_is_eog(vocab,token))break;result.answer+=token_piece(vocab,token);llama_batch one=llama_batch_get_one(&token,1);if(llama_decode(context.get(),one))throw std::runtime_error("native response decode failed");}
++        result.generation_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-generation_started).count();
++    }
++    return result;
++}
++
++int main(int argc, char ** argv) {
++    if (argc != 2 && argc != 4 && argc != 6) {
++        std::fprintf(stderr, "usage: %s SOURCE [backbone.gguf mmproj.gguf [epfe.gguf classifier.gguf]]\n", argv[0]);
++        return 2;
++    }
++    try {
++        using bench_clock=std::chrono::steady_clock;const auto process_started=bench_clock::now();
++        double model_load_ms=0,decode_canvas_ms=0,vision_gate_ms=0,generation_ms=0;int canvas_groups=0;
++        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(nullptr, llama_model_free);
++        mtmd::context_ptr vision(nullptr);
++        std::unique_ptr<llama_model, decltype(&llama_model_free)> epfe(nullptr, llama_model_free), classifier(nullptr, llama_model_free);
++        std::unique_ptr<epfe_session> epfe_state;
++        const char * prompt_env=std::getenv("MAGE_PROMPT"); const std::string user_prompt=prompt_env?prompt_env:"";
++        if (argc >= 4) {
++            const auto load_started=bench_clock::now();
++            llama_backend_init();
++            auto model_params = llama_model_default_params();
++            model_params.n_gpu_layers = 999;
++            model.reset(llama_model_load_from_file(argv[2], model_params));
++            if (!model) throw std::runtime_error("load backbone GGUF failed");
++            auto vision_params = mtmd_context_params_default();
++            vision_params.use_gpu = true;
++            vision_params.n_threads = 64;
++            vision_params.image_max_tokens = 4096;
++            vision.reset(mtmd_init_from_file(argv[3], model.get(), vision_params));
++            if (!vision) throw std::runtime_error("load Mage-ViT GGUF failed");
++            if (argc == 6) {
++                epfe.reset(llama_model_load_from_file(argv[4], model_params)); classifier.reset(llama_model_load_from_file(argv[5], model_params));
++                if (!epfe || !classifier) throw std::runtime_error("load StreamMind GGUF failed");
++                epfe_state.reset(new epfe_session(epfe.get()));
++            }
++            model_load_ms=std::chrono::duration<double,std::milli>(bench_clock::now()-load_started).count();
++        }
++        const std::string source=argv[1];
++        const char * dcvc_i=std::getenv("MAGE_DCVC_INTRA_GGUF");
++        const char * dcvc_p=std::getenv("MAGE_DCVC_INTER_GGUF");
++        const char * dcvc_dev=std::getenv("MAGE_DCVC_DEVICE");
++        std::unique_ptr<mage_dcvc_runtime> dcvc;
++        if(dcvc_i||dcvc_p){
++            if(!dcvc_i||!dcvc_p)throw std::runtime_error("both MAGE_DCVC_INTRA_GGUF and MAGE_DCVC_INTER_GGUF are required");
++            dcvc=std::make_unique<mage_dcvc_runtime>(dcvc_i,dcvc_p,dcvc_dev?dcvc_dev:"Vulkan0");
++        }
++        const bool live=source.find("://")!=std::string::npos;
++        size_t group_frames=32;if(const char*e=std::getenv("MAGE_GROUP_FRAMES"))group_frames=std::max(1,std::atoi(e));
++        double sample_fps=0;if(const char*e=std::getenv("MAGE_SAMPLE_FPS"))sample_fps=std::max(0.0,std::strtod(e,nullptr));
++        size_t queue_capacity=3;if(const char*e=std::getenv("MAGE_QUEUE_GROUPS"))queue_capacity=std::max(1,std::atoi(e));
++        bool drop_oldest=live;if(const char*e=std::getenv("MAGE_QUEUE_POLICY"))drop_oldest=std::string(e)=="latest";
++        group_queue groups(queue_capacity,drop_oldest);
++        std::thread producer([&]{
++            try { mage_codec_decoder decoder(source,1,!dcvc);mage_codec_frame frame;std::vector<mage_codec_frame> group;int index=0;double next_sample=-1;
++                while(decoder.next(frame)){
++                    if(sample_fps>0){if(next_sample<0)next_sample=frame.seconds;if(frame.seconds+1e-6<next_sample)continue;while(next_sample<=frame.seconds+1e-6)next_sample+=1.0/sample_fps;}
++                    group.push_back(std::move(frame));if(group.size()==group_frames){if(!groups.push({index++,std::move(group),bench_clock::now()}))break;group.clear();}}
++                // A tiny tail is useful for finite files, but on an endless
++                // source it is normally a disconnect artifact and must not
++                // evict a complete, newer analysis window.
++                if(!group.empty()&&(!live||group.size()>=4))groups.push({index++,std::move(group),bench_clock::now()});
++                groups.finish();
++            } catch(...) { groups.finish(std::current_exception()); }
++        });
++        queued_group queued;std::exception_ptr consumer_error;
++        double queue_wait_ms=0,max_queue_wait_ms=0;
++        int last_generated_group=-1000000;
++        try { while(groups.pop(queued)) {
++            if(dcvc){for(auto & frame:queued.frames){
++                auto map=dcvc->step(frame.rgb.data(),frame.height,frame.width,frame.width*3);
++                frame.bitcost_width=frame.bitcost_stride=map.width;frame.bitcost_height=map.height;frame.bitcost_block_size=16;
++                frame.bitcost.resize(map.bitmap.size());
++                for(size_t i=0;i<map.bitmap.size();++i)frame.bitcost[i]=static_cast<int32_t>(std::lround(map.bitmap[i]*1024.f));
++                frame.codec="dcvc-rt";
++            }}
++            const double wait_ms=std::chrono::duration<double,std::milli>(bench_clock::now()-queued.queued_at).count();queue_wait_ms+=wait_ms;max_queue_wait_ms=std::max(max_queue_wait_ms,wait_ms);
++            const auto canvas_started=bench_clock::now();
++            auto bundle = mage_codec_make_canvases(queued.frames);
++            decode_canvas_ms+=std::chrono::duration<double,std::milli>(bench_clock::now()-canvas_started).count();
++            dump_bundle(bundle,queued.index);
++            float source_fps=1.0f;
++            if(queued.frames.size()>1){const auto &first=queued.frames.front();const auto &last=queued.frames.back();const double duration=last.seconds-first.seconds;if(duration>0)source_fps=static_cast<float>((last.index-first.index)/duration);}
++            mtmd_bitmap * media = make_mtmd_bundle(bundle, source_fps);
++            const auto infer_started=bench_clock::now();
++            float peak_probability = 0;
++            auto gate_before_generation=[&](const vision_result & candidate){
++                if(!epfe_state||candidate.frames.empty())return true;
++                auto perception=epfe_state->push(candidate.means,candidate.frames.size());
++                auto gate=classify(classifier.get(),perception,candidate.frames.size());
++                for(size_t i=0;i<candidate.frames.size();++i)peak_probability=std::max(peak_probability,1.0f/(1.0f+std::exp(gate[2*i]-gate[2*i+1])));
++                float threshold=.5f;if(const char*e=std::getenv("MAGE_GATE_THRESHOLD"))threshold=std::strtof(e,nullptr);
++                int interval_groups=0;if(const char*e=std::getenv("MAGE_INTERVAL_GROUPS"))interval_groups=std::max(0,std::atoi(e));
++                int min_gap_groups=0;if(const char*e=std::getenv("MAGE_MIN_GAP_GROUPS"))min_gap_groups=std::max(0,std::atoi(e));
++                const bool due=interval_groups>0&&queued.index%interval_groups==0;
++                const bool triggered=(peak_probability>=threshold||due)&&queued.index-last_generated_group>=min_gap_groups;
++                if(triggered)last_generated_group=queued.index;
++                return triggered;
++            };
++            const vision_result encoded = vision ? encode_mtmd_bundle(vision.get(), model.get(), media, user_prompt,gate_before_generation) : vision_result{};
++            generation_ms+=encoded.generation_ms;
++            mtmd_bitmap_free(media);
++            vision_gate_ms+=std::chrono::duration<double,std::milli>(bench_clock::now()-infer_started).count()-encoded.generation_ms;++canvas_groups;
++            const double source_start=queued.frames.empty()?0:queued.frames.front().seconds,source_end=queued.frames.empty()?0:queued.frames.back().seconds;
++            std::printf("{\"event\":\"canvas_group\",\"segment\":%d,\"frames\":%zu,\"canvases\":%zu,"
++                        "\"canvas_size\":\"%dx%d\",\"source_width\":%d,\"source_height\":%d,\"positions\":%zu,\"vision_tokens\":%zu,\"vision_encode_count\":%d,\"timestamps\":%zu,\"source_start_seconds\":%.6f,\"source_end_seconds\":%.6f,\"source_fps\":%.6f,\"peak_probability\":%.7g,\"queue_wait_ms\":%.3f}\n",
++                        queued.index,queued.frames.size(), bundle.canvases_rgb.size(), bundle.canvas_width,
++                        bundle.canvas_height,queued.frames.empty()?0:queued.frames.front().width,queued.frames.empty()?0:queued.frames.front().height,
++                        bundle.patch_positions.size() / 3, encoded.tokens,vision?1:0,encoded.frames.size(),source_start,source_end,source_fps, peak_probability,wait_ms);
++            if(!encoded.answer.empty()){const auto escaped=json_escape(encoded.answer);std::printf("{\"event\":\"response\",\"segment\":%d,\"source_start_seconds\":%.6f,\"source_end_seconds\":%.6f,\"peak_probability\":%.7g,\"generation_ms\":%.3f,\"answer\":\"%s\"}\n",queued.index,source_start,source_end,peak_probability,encoded.generation_ms,escaped.c_str());}
++            else if(vision&&!user_prompt.empty())std::printf("{\"event\":\"suppressed\",\"segment\":%d,\"source_start_seconds\":%.6f,\"source_end_seconds\":%.6f,\"peak_probability\":%.7g}\n",queued.index,source_start,source_end,peak_probability);
++            std::fflush(stdout);
++        }} catch(...) { consumer_error=std::current_exception();groups.finish(consumer_error); }
++        producer.join();groups.rethrow();if(consumer_error)std::rethrow_exception(consumer_error);
++        const double total_ms=std::chrono::duration<double,std::milli>(bench_clock::now()-process_started).count();
++        std::fprintf(stderr,"MAGE_NATIVE_TIMING {\"groups\":%d,\"dropped_groups\":%zu,\"queue_peak\":%zu,\"queue_wait_ms\":%.3f,\"max_queue_wait_ms\":%.3f,\"model_load_ms\":%.3f,\"canvas_ms\":%.3f,\"vision_gate_ms\":%.3f,\"generation_ms\":%.3f,\"total_ms\":%.3f}\n",canvas_groups,groups.dropped_count(),groups.peak_depth(),queue_wait_ms,max_queue_wait_ms,model_load_ms,decode_canvas_ms,vision_gate_ms,generation_ms,total_ms);
++    } catch (const std::exception & error) {
++        std::fprintf(stderr, "mage-codec-stream: %s\n", error.what());
++        return 1;
++    }
++    return 0;
++}
+diff --git a/examples/mage-codec-stream/mage-dcvc-graph.cpp b/examples/mage-codec-stream/mage-dcvc-graph.cpp
+new file mode 100644
+index 000000000..01f0f1eb5
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-dcvc-graph.cpp
+@@ -0,0 +1,940 @@
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++#include "gguf.h"
++#include "mage-dcvc-primitives.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <fstream>
++#include <iostream>
++#include <numeric>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++struct gguf_del { void operator()(gguf_context * p) const { gguf_free(p); } };
++struct ctx_del { void operator()(ggml_context * p) const { ggml_free(p); } };
++struct backend_del { void operator()(ggml_backend * p) const { ggml_backend_free(p); } };
++struct buffer_del { void operator()(ggml_backend_buffer * p) const { ggml_backend_buffer_free(p); } };
++
++struct weights {
++    std::unique_ptr<gguf_context, gguf_del> gguf;
++    std::unique_ptr<ggml_context, ctx_del> ctx;
++    std::unique_ptr<ggml_backend_buffer, buffer_del> buffer;
++    std::unordered_map<std::string, ggml_tensor *> tensors;
++};
++
++static bool g_emulate_torch_half = false;
++static ggml_tensor * maybe_half(ggml_context * ctx, ggml_tensor * x) {
++    return g_emulate_torch_half ? ggml_cast(ctx,ggml_cast(ctx,x,GGML_TYPE_F16),GGML_TYPE_F32) : x;
++}
++
++static weights load_weights(const char * path, ggml_backend * backend) {
++    weights result;
++    ggml_context * meta_raw = nullptr;
++    result.gguf.reset(gguf_init_from_file(path, {true, &meta_raw}));
++    result.ctx.reset(meta_raw);
++    if (!result.gguf || !result.ctx) throw std::runtime_error("cannot load DCVC GGUF");
++    const int64_t n = gguf_get_n_tensors(result.gguf.get());
++    auto data = std::unique_ptr<ggml_context, ctx_del>(ggml_init({
++        static_cast<size_t>(n + 1)*ggml_tensor_overhead(), nullptr, true}));
++    std::unordered_map<std::string, size_t> offsets;
++    for (int64_t i=0;i<n;++i) {
++        const char * name=gguf_get_tensor_name(result.gguf.get(),i);
++        ggml_tensor * src=ggml_get_tensor(result.ctx.get(),name);
++        ggml_tensor * dst=ggml_dup_tensor(data.get(),src);
++        ggml_set_name(dst,name);
++        result.tensors.emplace(name,dst);
++        offsets.emplace(name,gguf_get_data_offset(result.gguf.get())+gguf_get_tensor_offset(result.gguf.get(),i));
++    }
++    result.buffer.reset(ggml_backend_alloc_ctx_tensors(data.get(),backend));
++    if (!result.buffer) throw std::runtime_error("cannot allocate DCVC weights");
++    ggml_backend_buffer_set_usage(result.buffer.get(),GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    std::ifstream file(path,std::ios::binary);
++    for (const auto & [name,tensor] : result.tensors) {
++        std::vector<uint8_t> bytes(ggml_nbytes(tensor));
++        file.seekg(static_cast<std::streamoff>(offsets.at(name)));
++        file.read(reinterpret_cast<char *>(bytes.data()),bytes.size());
++        if(file.gcount()!=static_cast<std::streamsize>(bytes.size()))throw std::runtime_error("short GGUF read");
++        ggml_backend_tensor_set(tensor,bytes.data(),0,bytes.size());
++    }
++    ggml_backend_synchronize(backend);
++    // The allocated tensors retain their data independently of the metadata arena.
++    result.ctx=std::move(data);
++    return result;
++}
++
++static std::vector<float> read_f32(const std::string & path, size_t count) {
++    std::ifstream file(path,std::ios::binary);
++    std::vector<float> out(count);
++    file.read(reinterpret_cast<char *>(out.data()),out.size()*sizeof(float));
++    if(file.gcount()!=static_cast<std::streamsize>(out.size()*sizeof(float)))throw std::runtime_error("short fixture read");
++    return out;
++}
++static std::vector<uint16_t> read_f16(const std::string & path,size_t count){std::ifstream f(path,std::ios::binary);
++    std::vector<uint16_t> v(count);f.read(reinterpret_cast<char*>(v.data()),v.size()*2);
++    if(f.gcount()!=static_cast<std::streamsize>(v.size()*2))throw std::runtime_error("short f16 fixture read");
++    return v;
++}
++static std::vector<uint8_t> read_u8(const std::string & path,size_t count){std::ifstream f(path,std::ios::binary);
++    std::vector<uint8_t> v(count);f.read(reinterpret_cast<char*>(v.data()),v.size());
++    if(f.gcount()!=static_cast<std::streamsize>(v.size()))throw std::runtime_error("short u8 fixture read");
++    return v;
++}
++
++static ggml_tensor * bias4d(ggml_context * ctx, ggml_tensor * bias) {
++    return ggml_reshape_4d(ctx,ggml_cast(ctx,bias,GGML_TYPE_F32),1,1,bias->ne[0],1);
++}
++
++static ggml_tensor * conv(ggml_context * ctx, ggml_tensor * x, const weights & w,
++        const std::string & base, bool depthwise=false, int stride=1, int padding=0) {
++    ggml_tensor * kernel=w.tensors.at(base+".weight");
++    ggml_tensor * out=depthwise
++        ? ggml_conv_2d_dw(ctx,kernel,x,stride,stride,1,1,1,1)
++        : ggml_conv_2d(ctx,kernel,x,stride,stride,padding,padding,1,1);
++    // torch Conv2d in half mode materializes the convolution result in F16
++    // before adding its F16 bias. ggml's CPU kernel otherwise leaves the GEMM
++    // accumulator in F32 through the bias addition.
++    out=maybe_half(ctx,out);
++    return maybe_half(ctx,ggml_add(ctx,out,bias4d(ctx,w.tensors.at(base+".bias"))));
++}
++
++static ggml_tensor * wsilu(ggml_context * ctx, ggml_tensor * x) {
++    return maybe_half(ctx,ggml_mul(ctx,x,ggml_sigmoid(ctx,ggml_scale(ctx,x,4.0f))));
++}
++
++static ggml_tensor * depth_block(ggml_context * ctx, ggml_tensor * x, const weights & w,
++        const std::string & base, bool has_adaptor, bool shortcut=false) {
++    ggml_tensor * residual=has_adaptor?conv(ctx,x,w,base+".adaptor"):x;
++    ggml_tensor * out=wsilu(ctx,conv(ctx,residual,w,base+".dc.0"));
++    out=conv(ctx,out,w,base+".dc.2",true);
++    out=maybe_half(ctx,ggml_add(ctx,conv(ctx,out,w,base+".dc.3"),residual));
++    ggml_tensor * ffn=wsilu(ctx,conv(ctx,out,w,base+".ffn.0"));
++    const int64_t half=ffn->ne[2]/2;
++    ggml_tensor * first=ggml_view_4d(ctx,ffn,ffn->ne[0],ffn->ne[1],half,ffn->ne[3],
++        ffn->nb[1],ffn->nb[2],ffn->nb[3],0);
++    ggml_tensor * second=ggml_view_4d(ctx,ffn,ffn->ne[0],ffn->ne[1],half,ffn->ne[3],
++        ffn->nb[1],ffn->nb[2],ffn->nb[3],static_cast<size_t>(half)*ffn->nb[2]);
++    ffn=maybe_half(ctx,ggml_add(ctx,first,second));
++    out=maybe_half(ctx,ggml_add(ctx,conv(ctx,ffn,w,base+".ffn.2"),out));
++    return shortcut?maybe_half(ctx,ggml_add(ctx,out,residual)):out;
++}
++
++static ggml_tensor * pixel_unshuffle(ggml_context * ctx, ggml_tensor * x, int factor) {
++    const int64_t w=x->ne[0],h=x->ne[1],c=x->ne[2],b=x->ne[3];
++    x=ggml_reshape_4d(ctx,x,factor,w/factor,h,c*b);
++    x=ggml_cont(ctx,ggml_permute(ctx,x,0,2,1,3));
++    x=ggml_reshape_4d(ctx,x,factor*factor,h/factor,w/factor,c*b);
++    x=ggml_cont(ctx,ggml_permute(ctx,x,0,2,1,3));
++    return ggml_reshape_4d(ctx,x,w/factor,h/factor,c*factor*factor,b);
++}
++
++static ggml_tensor * intra_encoder_after_unshuffle(ggml_context * ctx, ggml_tensor * x, const weights & w, int qp) {
++    x=depth_block(ctx,x,w,"enc.enc_1",true);
++    ggml_tensor * q=w.tensors.at("q_scale_enc");
++    if(q->ne[0]!=1||q->ne[1]!=1||q->ne[2]!=368||q->ne[3]!=64)
++        throw std::runtime_error("unexpected q_scale_enc layout");
++    ggml_tensor * qrow=ggml_view_4d(ctx,q,1,1,q->ne[2],1,q->nb[1],q->nb[2],q->nb[3],
++        static_cast<size_t>(qp)*q->nb[3]);
++    x=ggml_mul(ctx,x,ggml_cast(ctx,qrow,GGML_TYPE_F32));
++    for(int i=0;i<6;++i)x=depth_block(ctx,x,w,"enc.enc_2."+std::to_string(i),false);
++    return conv(ctx,x,w,"enc.enc_2.6",false,2,1);
++}
++
++static ggml_tensor * qp_vector(ggml_context * ctx, ggml_tensor * q, int qp, int channels) {
++    if(q->ne[0]!=1||q->ne[1]!=1||q->ne[2]!=channels||q->ne[3]<qp+1)
++        throw std::runtime_error("unexpected QP tensor layout");
++    return ggml_cast(ctx,ggml_view_4d(ctx,q,1,1,channels,1,q->nb[1],q->nb[2],q->nb[3],
++        static_cast<size_t>(qp)*q->nb[3]),GGML_TYPE_F32);
++}
++
++static ggml_tensor * residual_down2(ggml_context * ctx, ggml_tensor * x, const weights & w,
++        const std::string & base) {
++    x=conv(ctx,x,w,base+".down",false,2,0);
++    return depth_block(ctx,x,w,base+".conv",false,true);
++}
++
++static ggml_tensor * pixel_shuffle(ggml_context * ctx, ggml_tensor * x, int factor) {
++    const int64_t w=x->ne[0],h=x->ne[1],ci=x->ne[2],b=x->ne[3];
++    if(ci%(factor*factor))throw std::runtime_error("invalid pixel-shuffle channels");
++    const int64_t co=ci/(factor*factor);
++    // Split channel into [dx, dy, co], then reorder the six logical axes
++    // from [x,y,dx,dy,co,b] to [x,dx,y,dy,co,b]. ggml_permute is 4-D, so
++    // fold (x,y) and (co,b) first, transpose y/dx, and unfold afterwards.
++    x=ggml_reshape_4d(ctx,x,w*h,factor,factor,co*b);
++    x=ggml_cont(ctx,ggml_permute(ctx,x,1,0,2,3));
++    x=ggml_reshape_4d(ctx,x,w*factor,h,factor,co*b);
++    x=ggml_cont(ctx,ggml_permute(ctx,x,0,2,1,3));
++    return ggml_reshape_4d(ctx,x,w*factor,h*factor,co,b);
++}
++
++static ggml_tensor * residual_up2(ggml_context * ctx, ggml_tensor * x, const weights & w,
++        const std::string & base) {
++    x=pixel_shuffle(ctx,conv(ctx,x,w,base+".up.conv.0"),2);
++    return depth_block(ctx,x,w,base+".conv",false,true);
++}
++
++static ggml_tensor * intra_decoder(ggml_context * ctx, ggml_tensor * x, const weights & w, int qp) {
++    x=residual_up2(ctx,x,w,"dec.dec_1.0");
++    for(int i=1;i<=12;++i)x=depth_block(ctx,x,w,"dec.dec_1."+std::to_string(i),false);
++    x=ggml_mul(ctx,x,qp_vector(ctx,w.tensors.at("q_scale_dec"),qp,368));
++    x=depth_block(ctx,x,w,"dec.dec_2",true);
++    return ggml_clamp(ctx,pixel_shuffle(ctx,x,8),0.0f,1.0f);
++}
++
++struct inter_context { ggml_tensor * feature; ggml_tensor * ctx; ggml_tensor * ctx_t; };
++
++static inter_context inter_context_from_frame(ggml_context * ctx, ggml_tensor * ref_unshuffled,
++        const weights & w, int qp) {
++    ggml_tensor * feature=depth_block(ctx,ref_unshuffled,w,"feature_adaptor_i",true);
++    ggml_tensor * x1=depth_block(ctx,feature,w,"feature_extractor.conv1.0",false);
++    x1=depth_block(ctx,x1,w,"feature_extractor.conv1.1",false);
++    ggml_tensor * ctx_t=ggml_mul(ctx,x1,qp_vector(ctx,w.tensors.at("q_feature"),qp,256));
++    ggml_tensor * out=x1;
++    for(int i=0;i<4;++i)out=depth_block(ctx,out,w,"feature_extractor.conv2."+std::to_string(i),false);
++    return {feature,out,ctx_t};
++}
++
++static inter_context inter_context_from_feature(ggml_context * ctx, ggml_tensor * stored_feature,
++        const weights & w, int qp) {
++    ggml_tensor * feature=conv(ctx,stored_feature,w,"feature_adaptor_p");
++    ggml_tensor * x1=depth_block(ctx,feature,w,"feature_extractor.conv1.0",false);
++    x1=depth_block(ctx,x1,w,"feature_extractor.conv1.1",false);
++    ggml_tensor * ctx_t=ggml_mul(ctx,x1,qp_vector(ctx,w.tensors.at("q_feature"),qp,256));
++    ggml_tensor * out=x1;
++    for(int i=0;i<4;++i)out=depth_block(ctx,out,w,"feature_extractor.conv2."+std::to_string(i),false);
++    return {feature,out,ctx_t};
++}
++
++static ggml_tensor * inter_encoder(ggml_context * ctx, ggml_tensor * curr_unshuffled,
++        ggml_tensor * temporal_ctx, const weights & w, int qp) {
++    ggml_tensor * x=conv(ctx,curr_unshuffled,w,"encoder.conv1");
++    x=depth_block(ctx,ggml_concat(ctx,x,temporal_ctx,2),w,"encoder.conv2.0",true);
++    x=depth_block(ctx,x,w,"encoder.conv2.1",false);
++    x=depth_block(ctx,x,w,"encoder.conv3",false);
++    x=ggml_mul(ctx,x,qp_vector(ctx,w.tensors.at("q_encoder"),qp,256));
++    return conv(ctx,x,w,"encoder.down",false,2,1);
++}
++
++static ggml_tensor * inter_hyper_encoder(ggml_context * ctx,ggml_tensor * x,const weights & w){
++    x=depth_block(ctx,x,w,"hyper_encoder.conv.0",false);
++    x=residual_down2(ctx,x,w,"hyper_encoder.conv.1");
++    return residual_down2(ctx,x,w,"hyper_encoder.conv.2");
++}
++static ggml_tensor * inter_hyper_decoder(ggml_context * ctx,ggml_tensor * x,const weights & w){
++    x=residual_up2(ctx,x,w,"hyper_decoder.conv.0");x=residual_up2(ctx,x,w,"hyper_decoder.conv.1");
++    return depth_block(ctx,x,w,"hyper_decoder.conv.2",false);
++}
++static ggml_tensor * inter_prior_params(ggml_context * ctx,ggml_tensor * z,ggml_tensor * ctx_t,const weights & w){
++    ggml_tensor * hierarchical=inter_hyper_decoder(ctx,z,w);
++    ggml_tensor * temporal=residual_down2(ctx,ctx_t,w,"temporal_prior_encoder");
++    ggml_tensor * x=ggml_concat(ctx,hierarchical,temporal,2);
++    for(int i=0;i<3;++i)x=depth_block(ctx,x,w,"y_prior_fusion.conv."+std::to_string(i),false);
++    return conv(ctx,x,w,"y_prior_fusion.conv.3");
++}
++static ggml_tensor * inter_spatial_prior(ggml_context * ctx,ggml_tensor * x,const weights & w){
++    x=depth_block(ctx,x,w,"y_spatial_prior.conv.0",true);
++    x=depth_block(ctx,x,w,"y_spatial_prior.conv.1",false);
++    return conv(ctx,x,w,"y_spatial_prior.conv.2");
++}
++
++static ggml_tensor * inter_decoder(ggml_context * ctx, ggml_tensor * y_hat,
++        ggml_tensor * temporal_ctx, const weights & w, int qp) {
++    ggml_tensor * x=pixel_shuffle(ctx,conv(ctx,y_hat,w,"decoder.up.conv.0",false,1,1),2);
++    x=depth_block(ctx,ggml_concat(ctx,x,temporal_ctx,2),w,"decoder.conv1.0",true);
++    x=depth_block(ctx,x,w,"decoder.conv1.1",false);
++    x=depth_block(ctx,x,w,"decoder.conv1.2",false);
++    x=conv(ctx,x,w,"decoder.conv2");
++    return ggml_mul(ctx,x,qp_vector(ctx,w.tensors.at("q_decoder"),qp,256));
++}
++
++static ggml_tensor * inter_reconstruct_frame(ggml_context * ctx, ggml_tensor * feature,
++        const weights & w, int qp) {
++    ggml_tensor * x=feature;
++    for(int i=0;i<4;++i)x=depth_block(ctx,x,w,"recon_generation_net.conv."+std::to_string(i),i==0);
++    x=ggml_mul(ctx,x,qp_vector(ctx,w.tensors.at("q_recon"),qp,320));
++    return ggml_clamp(ctx,pixel_shuffle(ctx,conv(ctx,x,w,"recon_generation_net.head"),8),0.f,1.f);
++}
++
++struct inter_bitmap_result {
++    ggml_tensor * bitmap;
++    ggml_tensor * feature;
++};
++
++static ggml_tensor * inter_scale_fp16(ggml_context *,ggml_tensor *,ggml_tensor *);
++static ggml_tensor * masked_quant_fp16(ggml_context *,ggml_tensor *,ggml_tensor *,ggml_tensor *);
++struct prior_step { ggml_tensor * yhat; ggml_tensor * bits; };
++static prior_step prior_quant_bits(ggml_context *,ggml_tensor *,ggml_tensor *,ggml_tensor *,ggml_tensor *);
++
++static inter_bitmap_result inter_bitmap(ggml_context * ctx, ggml_tensor * curr_unshuffled,
++        const inter_context & ref, ggml_tensor * mask0, ggml_tensor * mask1,
++        const weights & w, int qp) {
++    ggml_tensor * y=inter_encoder(ctx,curr_unshuffled,ref.ctx,w,qp);
++    ggml_tensor * z=inter_hyper_encoder(ctx,y,w);
++    z=ggml_clamp(ctx,ggml_round_even(ctx,z),-128.f,127.f);
++    ggml_tensor * params=inter_prior_params(ctx,z,ref.ctx_t,w);
++    auto pview=[&](int start){return ggml_view_4d(ctx,params,params->ne[0],params->ne[1],128,1,
++        params->nb[1],params->nb[2],params->nb[3],static_cast<size_t>(start)*params->nb[2]);};
++    ggml_tensor * qdec=ggml_clamp(ctx,ggml_cont(ctx,pview(0)),.5f,1e9f);
++    ggml_tensor * yscaled=inter_scale_fp16(ctx,y,qdec);
++    prior_step p0=prior_quant_bits(ctx,yscaled,pview(128),pview(256),mask0);
++    p0.yhat=masked_quant_fp16(ctx,yscaled,pview(256),mask0);
++    ggml_tensor * spatial=inter_spatial_prior(ctx,ggml_concat(ctx,p0.yhat,params,2),w);
++    auto sview=[&](int start){return ggml_view_4d(ctx,spatial,spatial->ne[0],spatial->ne[1],128,1,
++        spatial->nb[1],spatial->nb[2],spatial->nb[3],static_cast<size_t>(start)*spatial->nb[2]);};
++    prior_step p1=prior_quant_bits(ctx,yscaled,sview(0),sview(128),mask1);
++    p1.yhat=masked_quant_fp16(ctx,yscaled,sview(128),mask1);
++    ggml_tensor * yhat=ggml_mul(ctx,ggml_add(ctx,p0.yhat,p1.yhat),qdec);
++    ggml_tensor * feature=inter_decoder(ctx,yhat,ref.ctx,w,qp);
++    ggml_tensor * bits=ggml_add(ctx,p0.bits,p1.bits);
++    ggml_tensor * channels_first=ggml_cont(ctx,ggml_permute(ctx,bits,1,2,0,3));
++    ggml_tensor * bitmap=ggml_reshape_2d(ctx,ggml_sum_rows(ctx,channels_first),bits->ne[0],bits->ne[1]);
++    return {bitmap,feature};
++}
++
++static ggml_tensor * hyper_encoder(ggml_context * ctx, ggml_tensor * x, const weights & w) {
++    x=depth_block(ctx,x,w,"hyper_enc.0",true);
++    x=residual_down2(ctx,x,w,"hyper_enc.1");
++    return residual_down2(ctx,x,w,"hyper_enc.2");
++}
++
++static ggml_tensor * hyper_decoder(ggml_context * ctx, ggml_tensor * x, const weights & w) {
++    x=residual_up2(ctx,x,w,"hyper_dec.0");
++    x=residual_up2(ctx,x,w,"hyper_dec.1");
++    return depth_block(ctx,x,w,"hyper_dec.2",true);
++}
++
++static ggml_tensor * hyper_decoder0_conv(ggml_context * ctx, ggml_tensor * x, const weights & w) {
++    return conv(ctx,x,w,"hyper_dec.0.up.conv.0");
++}
++
++static ggml_tensor * prior_fusion(ggml_context * ctx, ggml_tensor * x, const weights & w) {
++    x=depth_block(ctx,x,w,"y_prior_fusion.0",true);
++    x=depth_block(ctx,x,w,"y_prior_fusion.1",false);
++    x=depth_block(ctx,x,w,"y_prior_fusion.2",false);
++    return conv(ctx,x,w,"y_prior_fusion.3");
++}
++
++static ggml_tensor * spatial_prior(ggml_context * ctx, ggml_tensor * x, const weights & w,
++        const std::string & adaptor) {
++    x=depth_block(ctx,x,w,adaptor,true);
++    for(int i=0;i<3;++i)x=depth_block(ctx,x,w,"y_spatial_prior."+std::to_string(i),false);
++    return conv(ctx,x,w,"y_spatial_prior.3");
++}
++
++static ggml_tensor * sigmoid_affine(ggml_context * ctx, ggml_tensor * x) {
++    // sigmoid(x)*1.5 + 0.5 == sigmoid(x)*1.5 + sigmoid(0)
++    x=ggml_cont(ctx,x);
++    return maybe_half(ctx,ggml_add(ctx,ggml_scale(ctx,ggml_sigmoid(ctx,x),1.5f),
++        ggml_sigmoid(ctx,ggml_scale(ctx,x,0.0f))));
++}
++
++static ggml_tensor * masked_quant(ggml_context * ctx, ggml_tensor * y_scaled,
++        ggml_tensor * scales, ggml_tensor * means, ggml_tensor * mask) {
++    (void) scales;
++    if(g_emulate_torch_half){y_scaled=maybe_half(ctx,y_scaled);means=maybe_half(ctx,means);mask=maybe_half(ctx,mask);}
++    ggml_tensor * means_hat=ggml_mul(ctx,means,mask);
++    means_hat=maybe_half(ctx,means_hat);
++    ggml_tensor * residual=maybe_half(ctx,ggml_mul(ctx,maybe_half(ctx,ggml_sub(ctx,y_scaled,means_hat)),mask));
++    ggml_tensor * quant=ggml_clamp(ctx,ggml_round_even(ctx,residual),-128.0f,127.0f);
++    return maybe_half(ctx,ggml_add(ctx,quant,means_hat));
++}
++
++static ggml_tensor * fp16_barrier(ggml_context * ctx,ggml_tensor * x){
++    return ggml_cast(ctx,ggml_cast(ctx,x,GGML_TYPE_F16),GGML_TYPE_F32);
++}
++
++static ggml_tensor * masked_quant_fp16(ggml_context * ctx,ggml_tensor * y_scaled,
++        ggml_tensor * means,ggml_tensor * mask){
++    y_scaled=ggml_cast(ctx,y_scaled,GGML_TYPE_F16);means=ggml_cast(ctx,means,GGML_TYPE_F16);
++    mask=ggml_cast(ctx,mask,GGML_TYPE_F16);
++    ggml_tensor * means_hat=ggml_mul(ctx,means,mask);
++    ggml_tensor * residual=ggml_mul(ctx,ggml_sub(ctx,y_scaled,means_hat),mask);
++    ggml_tensor * quant=ggml_clamp(ctx,ggml_round_even(ctx,residual),-128.f,127.f);
++    return ggml_cast(ctx,ggml_add(ctx,quant,means_hat),GGML_TYPE_F32);
++}
++
++static ggml_tensor * inter_scale_fp16(ggml_context * ctx,ggml_tensor * y,ggml_tensor * qdec){
++    y=ggml_cast(ctx,y,GGML_TYPE_F16);qdec=ggml_cast(ctx,qdec,GGML_TYPE_F16);
++    // PyTorch: reciprocal(q_dec) followed by multiply, not a fused division.
++    // Build reciprocal as 1/q with a native F16 tensor of ones.
++    ggml_tensor * one=ggml_sigmoid(ctx,ggml_mul(ctx,qdec,ggml_sub(ctx,qdec,qdec)));
++    one=ggml_add(ctx,one,one);
++    return ggml_cast(ctx,ggml_mul(ctx,y,ggml_div(ctx,one,qdec)),GGML_TYPE_F32);
++}
++
++static ggml_tensor * erf_via_gelu(ggml_context * ctx, ggml_tensor * z) {
++    // GELU_ERF(x) = 0.5*x*(1+erf(x/sqrt(2))). For x=z*sqrt(2):
++    // erf(z)=2*GELU_ERF(x)/x-1. DCVC calls this only for q +/- 0.5,
++    // so x cannot be zero after division by a finite positive sigma.
++    ggml_tensor * x=ggml_scale(ctx,z,1.4142135623730951f);
++    ggml_tensor * one=ggml_sigmoid(ctx,ggml_scale(ctx,x,0.0f)); // 0.5
++    one=ggml_scale(ctx,one,2.0f);
++    return ggml_sub(ctx,ggml_scale(ctx,ggml_div(ctx,ggml_gelu_erf(ctx,x),x),2.0f),one);
++}
++
++static ggml_tensor * gaussian_bits(ggml_context * ctx, ggml_tensor * quant, ggml_tensor * scales) {
++    ggml_tensor * sigma=ggml_clamp(ctx,scales,0.11f,16.0f);
++    ggml_tensor * half=ggml_sigmoid(ctx,ggml_scale(ctx,quant,0.0f));
++    ggml_tensor * upper=erf_via_gelu(ctx,ggml_scale(ctx,
++        ggml_div(ctx,ggml_add(ctx,quant,half),sigma),0.7071067811865475f));
++    ggml_tensor * lower=erf_via_gelu(ctx,ggml_scale(ctx,
++        ggml_div(ctx,ggml_sub(ctx,quant,half),sigma),0.7071067811865475f));
++    ggml_tensor * probability=ggml_clamp(ctx,ggml_scale(ctx,ggml_sub(ctx,upper,lower),0.5f),1e-9f,1.0f);
++    return ggml_scale(ctx,ggml_log(ctx,probability),-1.4426950408889634f);
++}
++
++static prior_step prior_quant_bits(ggml_context * ctx, ggml_tensor * y_scaled,
++        ggml_tensor * scales, ggml_tensor * means, ggml_tensor * mask) {
++    if(g_emulate_torch_half){
++        y_scaled=maybe_half(ctx,y_scaled);scales=maybe_half(ctx,scales);means=maybe_half(ctx,means);mask=maybe_half(ctx,mask);
++    }
++    ggml_tensor * means_hat=ggml_mul(ctx,means,mask);
++    means_hat=maybe_half(ctx,means_hat);
++    ggml_tensor * residual=maybe_half(ctx,ggml_mul(ctx,maybe_half(ctx,ggml_sub(ctx,y_scaled,means_hat)),mask));
++    ggml_tensor * quant=ggml_clamp(ctx,ggml_round_even(ctx,residual),-128.0f,127.0f);
++    return {maybe_half(ctx,ggml_add(ctx,quant,means_hat)),gaussian_bits(ctx,quant,maybe_half(ctx,ggml_mul(ctx,scales,mask)))};
++}
++
++struct intra_bitmap_result { ggml_tensor * bitmap; ggml_tensor * x_hat; };
++
++static intra_bitmap_result intra_bitmap(ggml_context * ctx, ggml_tensor * unshuffled,
++        ggml_tensor * const masks[4], const weights & w, int qp) {
++    ggml_tensor * y=intra_encoder_after_unshuffle(ctx,unshuffled,w,qp);
++    ggml_tensor * z=hyper_encoder(ctx,y,w);
++    z=ggml_clamp(ctx,ggml_round_even(ctx,z),-128.0f,127.0f);
++    ggml_tensor * params=prior_fusion(ctx,hyper_decoder(ctx,z,w),w);
++    auto pview=[&](int64_t start,int64_t count){return ggml_view_4d(ctx,params,params->ne[0],params->ne[1],count,1,
++        params->nb[1],params->nb[2],params->nb[3],static_cast<size_t>(start)*params->nb[2]);};
++    ggml_tensor * qenc=sigmoid_affine(ctx,pview(0,1));
++    ggml_tensor * qdec=sigmoid_affine(ctx,pview(1,1));
++    ggml_tensor * scales=pview(2,256),* means=pview(258,256);
++    ggml_tensor * yscaled=maybe_half(ctx,ggml_mul(ctx,y,qenc));
++    ggml_tensor * reduced=conv(ctx,params,w,"y_spatial_prior_reduction");
++    prior_step steps[4];
++    steps[0]=prior_quant_bits(ctx,yscaled,scales,means,masks[0]);
++    ggml_set_name(steps[0].yhat,"dcvc.intra.yhat0");
++    ggml_tensor * sofar=steps[0].yhat;
++    for(int i=1;i<4;++i){
++        ggml_tensor * spatial=spatial_prior(ctx,ggml_concat(ctx,sofar,reduced,2),w,
++            "y_spatial_prior_adaptor_"+std::to_string(i));
++        ggml_tensor * ss=ggml_view_4d(ctx,spatial,spatial->ne[0],spatial->ne[1],256,1,spatial->nb[1],spatial->nb[2],spatial->nb[3],0);
++        ggml_tensor * mm=ggml_view_4d(ctx,spatial,spatial->ne[0],spatial->ne[1],256,1,spatial->nb[1],spatial->nb[2],spatial->nb[3],256*spatial->nb[2]);
++        steps[i]=prior_quant_bits(ctx,yscaled,ss,mm,masks[i]);
++        ggml_set_name(steps[i].yhat,("dcvc.intra.yhat"+std::to_string(i)).c_str());
++        sofar=maybe_half(ctx,ggml_add(ctx,sofar,steps[i].yhat));
++    }
++    ggml_tensor * bits=steps[0].bits;
++    for(int i=1;i<4;++i)bits=ggml_add(ctx,bits,steps[i].bits);
++    ggml_tensor * channels_first=ggml_cont(ctx,ggml_permute(ctx,bits,1,2,0,3));
++    ggml_tensor * bitmap=ggml_reshape_2d(ctx,ggml_sum_rows(ctx,channels_first),bits->ne[0],bits->ne[1]);
++    ggml_tensor * y_hat=maybe_half(ctx,ggml_mul(ctx,sofar,qdec));
++    ggml_tensor * x_hat=intra_decoder(ctx,y_hat,w,qp);
++    ggml_set_name(y_hat,"dcvc.intra.y_hat");
++    return {bitmap,x_hat};
++}
++
++static ggml_tensor * first_prior_pass(ggml_context * ctx, ggml_tensor * y,
++        ggml_tensor * params, ggml_tensor * mask) {
++    // params channels: q_enc raw, q_dec raw, scales[256], means[256].
++    auto view_channels=[&](int64_t start,int64_t count){return ggml_view_4d(ctx,params,params->ne[0],params->ne[1],count,1,
++        params->nb[1],params->nb[2],params->nb[3],static_cast<size_t>(start)*params->nb[2]);};
++    ggml_tensor * qenc=sigmoid_affine(ctx,view_channels(0,1));
++    ggml_tensor * scales=view_channels(2,256);
++    ggml_tensor * means=view_channels(258,256);
++    ggml_tensor * ys=ggml_mul(ctx,y,qenc);
++    return masked_quant(ctx,ys,scales,means,mask);
++}
++
++static void compare(const char * label, ggml_backend * backend, ggml_tensor * out,
++        ggml_cgraph * graph, const std::vector<float> & expected) {
++    if(ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS)
++        throw std::runtime_error(std::string(label)+" graph compute failed");
++    std::vector<float> actual(expected.size());
++    ggml_backend_tensor_get(out,actual.data(),0,actual.size()*sizeof(float));
++    double sum2=0,max_abs=0,sum_ref2=0;
++    for(size_t i=0;i<actual.size();++i){const double d=actual[i]-expected[i];sum2+=d*d;
++        max_abs=std::max(max_abs,std::abs(d));sum_ref2+=static_cast<double>(expected[i])*expected[i];}
++    std::cout<<label<<" n="<<actual.size()<<" rmse="<<std::sqrt(sum2/actual.size())
++             <<" max_abs="<<max_abs<<" rel_l2="<<std::sqrt(sum2/std::max(sum_ref2,1e-30))<<"\n";
++}
++
++static void compare_ranking(const char * label, ggml_backend * backend, ggml_tensor * out,
++        ggml_cgraph * graph, const std::vector<float> & expected) {
++    if(ggml_backend_graph_compute(backend,graph)!=GGML_STATUS_SUCCESS)
++        throw std::runtime_error(std::string(label)+" graph compute failed");
++    std::vector<float> actual(expected.size());
++    ggml_backend_tensor_get(out,actual.data(),0,actual.size()*sizeof(float));
++    const auto rank=[](const std::vector<float> & v){
++        std::vector<size_t> idx(v.size());std::iota(idx.begin(),idx.end(),0);
++        std::stable_sort(idx.begin(),idx.end(),[&](size_t a,size_t b){return v[a]<v[b];});
++        std::vector<double> r(v.size());for(size_t i=0;i<idx.size();++i)r[idx[i]]=i;
++        return r;
++    };
++    const auto ar=rank(actual),er=rank(expected);
++    const auto corr=[](const auto & a,const auto & b){double ma=0,mb=0,ab=0,aa=0,bb=0;
++        for(size_t i=0;i<a.size();++i){ma+=a[i];mb+=b[i];}ma/=a.size();mb/=b.size();
++        for(size_t i=0;i<a.size();++i){const double x=a[i]-ma,y=b[i]-mb;ab+=x*y;aa+=x*x;bb+=y*y;}
++        return ab/std::sqrt(std::max(aa*bb,1e-30));};
++    std::vector<double> ad(actual.begin(),actual.end()),ed(expected.begin(),expected.end());
++    std::cout<<label<<" pearson="<<corr(ad,ed)<<" spearman="<<corr(ar,er);
++    for(size_t k:{size_t(1),size_t(4),size_t(8)}){std::vector<size_t> ai(actual.size()),ei(expected.size());
++        std::iota(ai.begin(),ai.end(),0);std::iota(ei.begin(),ei.end(),0);
++        std::partial_sort(ai.begin(),ai.begin()+k,ai.end(),[&](size_t a,size_t b){return actual[a]>actual[b];});
++        std::partial_sort(ei.begin(),ei.begin()+k,ei.end(),[&](size_t a,size_t b){return expected[a]>expected[b];});
++        size_t overlap=0;for(size_t i=0;i<k;++i)overlap+=std::find(ei.begin(),ei.begin()+k,ai[i])!=ei.begin()+k;
++        std::cout<<" top"<<k<<"="<<overlap<<"/"<<k;}
++    std::cout<<"\n";
++}
++
++#ifndef MAGE_DCVC_GRAPH_LIBRARY
++int main(int argc,char ** argv) {
++    if(argc!=4&&argc!=6&&argc!=7){std::cerr<<"usage: "<<argv[0]<<" INTRA.gguf FIXTURE_DIR DEVICE [INTER.gguf INTER_FIXTURE_DIR [SEQUENCE_FIXTURE_DIR]]\n";return 2;}
++    try {
++        ggml_backend_dev_t dev=ggml_backend_dev_by_name(argv[3]);
++        if(!dev)throw std::runtime_error("backend not found");
++        std::unique_ptr<ggml_backend,backend_del> backend(ggml_backend_dev_init(dev,nullptr));
++        auto w=load_weights(argv[1],backend.get());
++        if(std::string(argv[2]).find("f16native")!=std::string::npos)g_emulate_torch_half=true;
++        constexpr int W=8,H=8,CI=192,CO=368;
++        auto input=read_f32(std::string(argv[2])+"/input_f32.bin",W*H*CI);
++        auto expected=read_f32(std::string(argv[2])+"/output_f32.bin",W*H*CO);
++        std::unique_ptr<ggml_context,ctx_del> ctx(ggml_init({64*1024*1024,nullptr,true}));
++        ggml_tensor * inp=ggml_new_tensor_4d(ctx.get(),GGML_TYPE_F32,W,H,CI,1);
++        ggml_set_input(inp);
++        ggml_tensor * out=depth_block(ctx.get(),inp,w,"enc.enc_1",true);
++        ggml_set_output(out);
++        ggml_cgraph * graph=ggml_new_graph_custom(ctx.get(),4096,false);
++        ggml_build_forward_expand(graph,out);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> graph_buffer(
++            ggml_backend_alloc_ctx_tensors(ctx.get(),backend.get()));
++        if(!graph_buffer)throw std::runtime_error("graph allocation failed");
++        ggml_backend_tensor_set(inp,input.data(),0,input.size()*sizeof(float));
++        const ggml_status status=ggml_backend_graph_compute(backend.get(),graph);
++        if(status!=GGML_STATUS_SUCCESS)throw std::runtime_error("graph compute failed");
++        std::vector<float> actual(expected.size());
++        ggml_backend_tensor_get(out,actual.data(),0,actual.size()*sizeof(float));
++        double sum2=0,max_abs=0,sum_ref2=0;
++        for(size_t i=0;i<actual.size();++i){
++            const double d=actual[i]-expected[i]; sum2+=d*d; max_abs=std::max(max_abs,std::abs(d));
++            sum_ref2+=static_cast<double>(expected[i])*expected[i];
++        }
++        const double rmse=std::sqrt(sum2/actual.size());
++        const double rel=std::sqrt(sum2/std::max(sum_ref2,1e-30));
++        std::cout<<"DCVC_BLOCK_TEST device="<<argv[3]<<" n="<<actual.size()
++                 <<" rmse="<<rmse<<" max_abs="<<max_abs<<" rel_l2="<<rel<<"\n";
++        // ggml consumes the F16 kernels directly, whereas the CPU reference
++        // expands the same representable values to F32 before convolution.
++        // The observed relative L2 is the primary scale-independent gate.
++        if((!g_emulate_torch_half&&(rel>2.0e-4||rmse>8e-4||max_abs>5e-3))||
++                (g_emulate_torch_half&&rel>1.5e-3))
++            throw std::runtime_error("DepthConvBlock tolerance exceeded");
++        auto encoder_input=read_f32(std::string(argv[2])+"/encoder_unshuffled_input_f32.bin",8*8*192);
++        auto encoder_expected=read_f32(std::string(argv[2])+"/encoder_output_qp42_f32.bin",4*4*256);
++        std::unique_ptr<ggml_context,ctx_del> enc_ctx(ggml_init({128*1024*1024,nullptr,true}));
++        ggml_tensor * enc_in=ggml_new_tensor_4d(enc_ctx.get(),GGML_TYPE_F32,8,8,192,1);
++        ggml_set_input(enc_in);
++        ggml_tensor * enc_out=intra_encoder_after_unshuffle(enc_ctx.get(),enc_in,w,42);
++        ggml_set_output(enc_out);
++        ggml_cgraph * enc_graph=ggml_new_graph_custom(enc_ctx.get(),16384,false);
++        ggml_build_forward_expand(enc_graph,enc_out);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> enc_buffer(
++            ggml_backend_alloc_ctx_tensors(enc_ctx.get(),backend.get()));
++        if(!enc_buffer)throw std::runtime_error("encoder graph allocation failed");
++        ggml_backend_tensor_set(enc_in,encoder_input.data(),0,encoder_input.size()*sizeof(float));
++        if(ggml_backend_graph_compute(backend.get(),enc_graph)!=GGML_STATUS_SUCCESS)
++            throw std::runtime_error("encoder graph compute failed");
++        std::vector<float> encoder_actual(encoder_expected.size());
++        ggml_backend_tensor_get(enc_out,encoder_actual.data(),0,encoder_actual.size()*sizeof(float));
++        sum2=0;max_abs=0;sum_ref2=0;
++        for(size_t i=0;i<encoder_actual.size();++i){const double d=encoder_actual[i]-encoder_expected[i];
++            sum2+=d*d;max_abs=std::max(max_abs,std::abs(d));sum_ref2+=static_cast<double>(encoder_expected[i])*encoder_expected[i];}
++        const double enc_rmse=std::sqrt(sum2/encoder_actual.size()),enc_rel=std::sqrt(sum2/std::max(sum_ref2,1e-30));
++        std::cout<<"DCVC_ENCODER_TEST device="<<argv[3]<<" n="<<encoder_actual.size()
++                 <<" rmse="<<enc_rmse<<" max_abs="<<max_abs<<" rel_l2="<<enc_rel<<"\n";
++        if(enc_rel>1.5e-3||enc_rmse>8e-3||max_abs>5e-2)
++            throw std::runtime_error("intra encoder tolerance exceeded");
++
++        auto z_input=read_f32(std::string(argv[2])+"/y_pad_f32.bin",4*4*256);
++        auto z_expected=read_f32(std::string(argv[2])+"/hyper_enc_f32.bin",128);
++        std::unique_ptr<ggml_context,ctx_del> hctx(ggml_init({256*1024*1024,nullptr,true}));
++        ggml_tensor * hin=ggml_new_tensor_4d(hctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(hin);
++        ggml_tensor * zout=hyper_encoder(hctx.get(),hin,w);ggml_set_output(zout);
++        ggml_cgraph * hg=ggml_new_graph_custom(hctx.get(),32768,false);ggml_build_forward_expand(hg,zout);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> hb(ggml_backend_alloc_ctx_tensors(hctx.get(),backend.get()));
++        ggml_backend_tensor_set(hin,z_input.data(),0,z_input.size()*sizeof(float));
++        compare("DCVC_HYPER_ENCODER_TEST",backend.get(),zout,hg,z_expected);
++
++        auto zh_input=read_f32(std::string(argv[2])+"/z_hat_f32.bin",128);
++        auto hdc_expected=read_f32(std::string(argv[2])+"/hyper_dec0_conv_f32.bin",512);
++        auto hds_expected=read_f32(std::string(argv[2])+"/hyper_dec0_shuffle_f32.bin",2*2*128);
++        auto hd0_expected=read_f32(std::string(argv[2])+"/hyper_dec0_f32.bin",2*2*128);
++        auto hd1c_expected=read_f32(std::string(argv[2])+"/hyper_dec1_conv_f32.bin",2*2*512);
++        auto hd1s_expected=read_f32(std::string(argv[2])+"/hyper_dec1_shuffle_f32.bin",4*4*128);
++        auto hd1_expected=read_f32(std::string(argv[2])+"/hyper_dec1_f32.bin",4*4*128);
++        auto hd_expected=read_f32(std::string(argv[2])+"/hyper_dec_f32.bin",4*4*256);
++        std::unique_ptr<ggml_context,ctx_del> dctx(ggml_init({256*1024*1024,nullptr,true}));
++        ggml_tensor * din=ggml_new_tensor_4d(dctx.get(),GGML_TYPE_F32,1,1,128,1);ggml_set_input(din);
++        ggml_tensor * dconv=hyper_decoder0_conv(dctx.get(),din,w);
++        ggml_tensor * dshuffle=pixel_shuffle(dctx.get(),dconv,2);
++        ggml_tensor * d0=residual_up2(dctx.get(),din,w,"hyper_dec.0");
++        ggml_tensor * d1conv=conv(dctx.get(),d0,w,"hyper_dec.1.up.conv.0");
++        ggml_tensor * d1shuffle=pixel_shuffle(dctx.get(),d1conv,2);
++        ggml_tensor * d1=residual_up2(dctx.get(),d0,w,"hyper_dec.1");
++        ggml_tensor * dout=hyper_decoder(dctx.get(),din,w);ggml_set_output(dout);
++        ggml_cgraph * dg=ggml_new_graph_custom(dctx.get(),32768,false);ggml_build_forward_expand(dg,dout);
++        ggml_build_forward_expand(dg,dconv);
++        ggml_build_forward_expand(dg,dshuffle);
++        ggml_build_forward_expand(dg,d0);
++        ggml_build_forward_expand(dg,d1conv);ggml_build_forward_expand(dg,d1shuffle);ggml_build_forward_expand(dg,d1);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> db(ggml_backend_alloc_ctx_tensors(dctx.get(),backend.get()));
++        ggml_backend_tensor_set(din,zh_input.data(),0,zh_input.size()*sizeof(float));
++        compare("DCVC_HYPER_DEC0_CONV_TEST",backend.get(),dconv,dg,hdc_expected);
++        compare("DCVC_PIXEL_SHUFFLE_TEST",backend.get(),dshuffle,dg,hds_expected);
++        compare("DCVC_HYPER_DEC0_TEST",backend.get(),d0,dg,hd0_expected);
++        compare("DCVC_HYPER_DEC1_CONV_TEST",backend.get(),d1conv,dg,hd1c_expected);
++        compare("DCVC_HYPER_DEC1_SHUFFLE_TEST",backend.get(),d1shuffle,dg,hd1s_expected);
++        compare("DCVC_HYPER_DEC1_TEST",backend.get(),d1,dg,hd1_expected);
++        compare("DCVC_HYPER_DECODER_TEST",backend.get(),dout,dg,hd_expected);
++
++        auto pf_input=hd_expected;
++        auto pf_expected=read_f32(std::string(argv[2])+"/prior_fusion_f32.bin",4*4*514);
++        std::unique_ptr<ggml_context,ctx_del> pctx(ggml_init({512*1024*1024,nullptr,true}));
++        ggml_tensor * pin=ggml_new_tensor_4d(pctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(pin);
++        ggml_tensor * pout=prior_fusion(pctx.get(),pin,w);ggml_set_output(pout);
++        ggml_cgraph * pg=ggml_new_graph_custom(pctx.get(),32768,false);ggml_build_forward_expand(pg,pout);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> pb(ggml_backend_alloc_ctx_tensors(pctx.get(),backend.get()));
++        ggml_backend_tensor_set(pin,pf_input.data(),0,pf_input.size()*sizeof(float));
++        compare("DCVC_PRIOR_FUSION_TEST",backend.get(),pout,pg,pf_expected);
++
++        auto params_input=read_f32(std::string(argv[2])+"/params_f32.bin",4*4*514);
++        auto y_input=read_f32(std::string(argv[2])+"/encoder_output_qp42_f32.bin",4*4*256);
++        auto mask_input=read_f32(std::string(argv[2])+"/mask0_f32.bin",4*4*256);
++        auto yh0_expected=read_f32(std::string(argv[2])+"/y_hat0_f32.bin",4*4*256);
++        std::unique_ptr<ggml_context,ctx_del> qctx(ggml_init({128*1024*1024,nullptr,true}));
++        ggml_tensor * qparams=ggml_new_tensor_4d(qctx.get(),GGML_TYPE_F32,4,4,514,1);ggml_set_input(qparams);
++        ggml_tensor * qy=ggml_new_tensor_4d(qctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(qy);
++        ggml_tensor * qmask=ggml_new_tensor_4d(qctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(qmask);
++        ggml_tensor * qout=first_prior_pass(qctx.get(),qy,qparams,qmask);ggml_set_output(qout);
++        ggml_cgraph * qg=ggml_new_graph_custom(qctx.get(),4096,false);ggml_build_forward_expand(qg,qout);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> qb(ggml_backend_alloc_ctx_tensors(qctx.get(),backend.get()));
++        ggml_backend_tensor_set(qparams,params_input.data(),0,params_input.size()*sizeof(float));
++        ggml_backend_tensor_set(qy,y_input.data(),0,y_input.size()*sizeof(float));
++        ggml_backend_tensor_set(qmask,mask_input.data(),0,mask_input.size()*sizeof(float));
++        compare("DCVC_PRIOR_PASS0_TEST",backend.get(),qout,qg,yh0_expected);
++
++        auto reduced_input=read_f32(std::string(argv[2])+"/reduced_f32.bin",4*4*256);
++        auto spatial1_expected=read_f32(std::string(argv[2])+"/spatial1_f32.bin",4*4*512);
++        std::unique_ptr<ggml_context,ctx_del> sctx(ggml_init({512*1024*1024,nullptr,true}));
++        ggml_tensor * syh=ggml_new_tensor_4d(sctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(syh);
++        ggml_tensor * sred=ggml_new_tensor_4d(sctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(sred);
++        ggml_tensor * sout=spatial_prior(sctx.get(),ggml_concat(sctx.get(),syh,sred,2),w,"y_spatial_prior_adaptor_1");
++        ggml_set_output(sout);ggml_cgraph * sg=ggml_new_graph_custom(sctx.get(),32768,false);ggml_build_forward_expand(sg,sout);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> sb(ggml_backend_alloc_ctx_tensors(sctx.get(),backend.get()));
++        ggml_backend_tensor_set(syh,yh0_expected.data(),0,yh0_expected.size()*sizeof(float));
++        ggml_backend_tensor_set(sred,reduced_input.data(),0,reduced_input.size()*sizeof(float));
++        compare("DCVC_SPATIAL_PRIOR1_TEST",backend.get(),sout,sg,spatial1_expected);
++
++        auto yh1_expected=read_f32(std::string(argv[2])+"/y_hat1_f32.bin",4*4*256);
++        auto yh01_expected=read_f32(std::string(argv[2])+"/y_hat01_f32.bin",4*4*256);
++        auto yh2_expected=read_f32(std::string(argv[2])+"/y_hat2_f32.bin",4*4*256);
++        auto yh012_expected=read_f32(std::string(argv[2])+"/y_hat012_f32.bin",4*4*256);
++        auto yh3_expected=read_f32(std::string(argv[2])+"/y_hat3_f32.bin",4*4*256);
++        auto ys_input=read_f32(std::string(argv[2])+"/y_scaled_f32.bin",4*4*256);
++        auto mask1_input=read_f32(std::string(argv[2])+"/mask1_f32.bin",4*4*256);
++        auto mask2_input=read_f32(std::string(argv[2])+"/mask2_f32.bin",4*4*256);
++        auto mask3_input=read_f32(std::string(argv[2])+"/mask3_f32.bin",4*4*256);
++        std::unique_ptr<ggml_context,ctx_del> actx(ggml_init({1024*1024*1024,nullptr,true}));
++        ggml_tensor * ay=ggml_new_tensor_4d(actx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(ay);
++        ggml_tensor * ared=ggml_new_tensor_4d(actx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(ared);
++        ggml_tensor * ayh0=ggml_new_tensor_4d(actx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(ayh0);
++        ggml_tensor * am1=ggml_new_tensor_4d(actx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(am1);
++        ggml_tensor * am2=ggml_new_tensor_4d(actx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(am2);
++        ggml_tensor * am3=ggml_new_tensor_4d(actx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(am3);
++        auto run_pass=[&](ggml_tensor * sofar,ggml_tensor * mask,const std::string & adaptor){
++            ggml_tensor * spatial=spatial_prior(actx.get(),ggml_concat(actx.get(),sofar,ared,2),w,adaptor);
++            ggml_tensor * scales=ggml_view_4d(actx.get(),spatial,4,4,256,1,spatial->nb[1],spatial->nb[2],spatial->nb[3],0);
++            ggml_tensor * means=ggml_view_4d(actx.get(),spatial,4,4,256,1,spatial->nb[1],spatial->nb[2],spatial->nb[3],256*spatial->nb[2]);
++            return masked_quant(actx.get(),ay,scales,means,mask);
++        };
++        ggml_tensor * ayh1=run_pass(ayh0,am1,"y_spatial_prior_adaptor_1");
++        ggml_tensor * ayh01=ggml_add(actx.get(),ayh0,ayh1);
++        ggml_tensor * ayh2=run_pass(ayh01,am2,"y_spatial_prior_adaptor_2");
++        ggml_tensor * ayh012=ggml_add(actx.get(),ayh01,ayh2);
++        ggml_tensor * ayh3=run_pass(ayh012,am3,"y_spatial_prior_adaptor_3");
++        ggml_cgraph * ag=ggml_new_graph_custom(actx.get(),65536,false);
++        for(auto * node:{ayh1,ayh01,ayh2,ayh012,ayh3})ggml_build_forward_expand(ag,node);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> ab(ggml_backend_alloc_ctx_tensors(actx.get(),backend.get()));
++        ggml_backend_tensor_set(ay,ys_input.data(),0,ys_input.size()*sizeof(float));
++        ggml_backend_tensor_set(ared,reduced_input.data(),0,reduced_input.size()*sizeof(float));
++        ggml_backend_tensor_set(ayh0,yh0_expected.data(),0,yh0_expected.size()*sizeof(float));
++        ggml_backend_tensor_set(am1,mask1_input.data(),0,mask1_input.size()*sizeof(float));
++        ggml_backend_tensor_set(am2,mask2_input.data(),0,mask2_input.size()*sizeof(float));
++        ggml_backend_tensor_set(am3,mask3_input.data(),0,mask3_input.size()*sizeof(float));
++        compare("DCVC_PRIOR_PASS1_TEST",backend.get(),ayh1,ag,yh1_expected);
++        compare("DCVC_PRIOR_SUM01_TEST",backend.get(),ayh01,ag,yh01_expected);
++        compare("DCVC_PRIOR_PASS2_TEST",backend.get(),ayh2,ag,yh2_expected);
++        compare("DCVC_PRIOR_SUM012_TEST",backend.get(),ayh012,ag,yh012_expected);
++        compare("DCVC_PRIOR_PASS3_TEST",backend.get(),ayh3,ag,yh3_expected);
++
++        auto yq0_input=read_f32(std::string(argv[2])+"/y_q0_f32.bin",4*4*256);
++        auto sh0_input=read_f32(std::string(argv[2])+"/s_hat0_f32.bin",4*4*256);
++        auto bits0_expected=read_f32(std::string(argv[2])+"/bits0_f32.bin",4*4*256);
++        std::unique_ptr<ggml_context,ctx_del> bctx(ggml_init({128*1024*1024,nullptr,true}));
++        ggml_tensor * bq=ggml_new_tensor_4d(bctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(bq);
++        ggml_tensor * bs=ggml_new_tensor_4d(bctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(bs);
++        ggml_tensor * bout=gaussian_bits(bctx.get(),bq,bs);ggml_set_output(bout);
++        ggml_cgraph * bg=ggml_new_graph_custom(bctx.get(),4096,false);ggml_build_forward_expand(bg,bout);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> bb(ggml_backend_alloc_ctx_tensors(bctx.get(),backend.get()));
++        ggml_backend_tensor_set(bq,yq0_input.data(),0,yq0_input.size()*sizeof(float));
++        ggml_backend_tensor_set(bs,sh0_input.data(),0,sh0_input.size()*sizeof(float));
++        compare("DCVC_GAUSSIAN_BITS0_TEST",backend.get(),bout,bg,bits0_expected);
++
++        std::vector<float> bits_all(4*4*256*4);
++        for(int pass=0;pass<4;++pass){auto v=read_f32(std::string(argv[2])+"/bits"+std::to_string(pass)+"_f32.bin",4*4*256);
++            // Source files are [pass,C,H,W]. Build [C*passes,H,W] so channel
++            // reduction is contiguous for every spatial location.
++            for(int c=0;c<256;++c)for(int pos=0;pos<16;++pos)
++                bits_all[(static_cast<size_t>(pass)*256+c)*16+pos]=v[static_cast<size_t>(c)*16+pos];}
++        auto bitmap_expected=read_f32(std::string(argv[2])+"/bitmap_f32.bin",16);
++        std::unique_ptr<ggml_context,ctx_del> bmctx(ggml_init({128*1024*1024,nullptr,true}));
++        ggml_tensor * bmin=ggml_new_tensor_3d(bmctx.get(),GGML_TYPE_F32,4,4,256*4);ggml_set_input(bmin);
++        ggml_tensor * bmchannels=ggml_cont(bmctx.get(),ggml_permute(bmctx.get(),bmin,1,2,0,3));
++        ggml_tensor * bmout=ggml_reshape_2d(bmctx.get(),ggml_sum_rows(bmctx.get(),bmchannels),4,4);
++        ggml_set_output(bmout);ggml_cgraph * bmg=ggml_new_graph_custom(bmctx.get(),4096,false);ggml_build_forward_expand(bmg,bmout);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> bmb(ggml_backend_alloc_ctx_tensors(bmctx.get(),backend.get()));
++        ggml_backend_tensor_set(bmin,bits_all.data(),0,bits_all.size()*sizeof(float));
++        compare("DCVC_BITMAP_REDUCTION_TEST",backend.get(),bmout,bmg,bitmap_expected);
++
++        std::unique_ptr<ggml_context,ctx_del> fullctx(ggml_init({2ULL*1024*1024*1024,nullptr,true}));
++        ggml_tensor * fullin=ggml_new_tensor_4d(fullctx.get(),GGML_TYPE_F32,8,8,192,1);ggml_set_input(fullin);
++        ggml_tensor * fullm[4];
++        std::vector<std::vector<float>> full_masks;
++        for(int i=0;i<4;++i){full_masks.push_back(read_f32(std::string(argv[2])+"/mask"+std::to_string(i)+"_f32.bin",4096));
++            fullm[i]=ggml_new_tensor_4d(fullctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(fullm[i]);}
++        auto full=intra_bitmap(fullctx.get(),fullin,fullm,w,42);
++        ggml_tensor * fullout=full.bitmap;ggml_set_output(fullout);ggml_set_output(full.x_hat);
++        ggml_cgraph * fullg=ggml_new_graph_custom(fullctx.get(),131072,false);
++        ggml_build_forward_expand(fullg,fullout);ggml_build_forward_expand(fullg,full.x_hat);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> fullb(ggml_backend_alloc_ctx_tensors(fullctx.get(),backend.get()));
++        ggml_backend_tensor_set(fullin,encoder_input.data(),0,encoder_input.size()*sizeof(float));
++        for(int i=0;i<4;++i)ggml_backend_tensor_set(fullm[i],full_masks[i].data(),0,full_masks[i].size()*sizeof(float));
++        compare("DCVC_INTRA_BITMAP_E2E_TEST",backend.get(),fullout,fullg,bitmap_expected);
++        auto full_xhat_expected=read_f32(std::string(argv[2])+"/x_hat_f32.bin",64*64*3);
++        compare("DCVC_INTRA_XHAT_E2E_TEST",backend.get(),full.x_hat,fullg,full_xhat_expected);
++        auto yhat_input=read_f32(std::string(argv[2])+"/y_hat_f32.bin",4096);
++        if(auto * native_yhat=ggml_graph_get_tensor(fullg,"dcvc.intra.y_hat")){
++            std::vector<float> got(yhat_input.size());ggml_backend_tensor_get(native_yhat,got.data(),0,got.size()*4);
++            size_t changed=0,large=0;double max_abs=0,sum2=0,ref2=0;for(size_t i=0;i<got.size();++i){double d=std::abs(got[i]-yhat_input[i]);changed+=d>1e-3;large+=d>.25;max_abs=std::max(max_abs,d);sum2+=d*d;ref2+=yhat_input[i]*yhat_input[i];}
++            std::cout<<"DCVC_INTRA_YHAT_SYMBOL_DRIFT changed="<<changed<<"/"<<got.size()<<" large="<<large<<" max_abs="<<max_abs<<" rel_l2="<<std::sqrt(sum2/ref2)<<"\n";
++        }
++        for(int pass=0;pass<4;++pass){
++            auto expected_pass=read_f32(std::string(argv[2])+"/y_hat"+std::to_string(pass)+"_f32.bin",4096);
++            if(auto * t=ggml_graph_get_tensor(fullg,("dcvc.intra.yhat"+std::to_string(pass)).c_str())){
++                std::vector<float> got(expected_pass.size());ggml_backend_tensor_get(t,got.data(),0,got.size()*4);
++                size_t symbol=0,large=0;double max_abs=0;for(size_t i=0;i<got.size();++i){double d=std::abs(got[i]-expected_pass[i]);symbol+=d>.5;large+=d>.25;max_abs=std::max(max_abs,d);}
++                std::cout<<"DCVC_INTRA_PASS_SYMBOL_DRIFT pass="<<pass<<" symbol="<<symbol<<" large="<<large<<" max_abs="<<max_abs<<"\n";
++            }
++        }
++        auto xhat_expected=read_f32(std::string(argv[2])+"/x_hat_f32.bin",64*64*3);
++        std::unique_ptr<ggml_context,ctx_del> xctx(ggml_init({2ULL*1024*1024*1024,nullptr,true}));
++        ggml_tensor * xin=ggml_new_tensor_4d(xctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(xin);
++        ggml_tensor * xout=intra_decoder(xctx.get(),xin,w,42);ggml_set_output(xout);
++        ggml_cgraph * xg=ggml_new_graph_custom(xctx.get(),65536,false);ggml_build_forward_expand(xg,xout);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> xb(ggml_backend_alloc_ctx_tensors(xctx.get(),backend.get()));
++        ggml_backend_tensor_set(xin,yhat_input.data(),0,yhat_input.size()*sizeof(float));
++        compare("DCVC_INTRA_DECODER_TEST",backend.get(),xout,xg,xhat_expected);
++        if(argc>=6){
++            auto iw=load_weights(argv[4],backend.get());const std::string idir=argv[5];
++            const int inter_qp=std::getenv("MAGE_DCVC_TEST_QP")?std::stoi(std::getenv("MAGE_DCVC_TEST_QP")):42;
++            auto ref=read_f32(idir+"/ref_f32.bin",64*64*3),curr=read_f32(idir+"/curr_f32.bin",64*64*3);
++            auto feature_expected=read_f32(idir+"/feature_f32.bin",8*8*256);
++            auto ictx_expected=read_f32(idir+"/ctx_f32.bin",8*8*256);
++            auto ictxt_expected=read_f32(idir+"/ctx_t_f32.bin",8*8*256);
++            auto iy_expected=read_f32(idir+"/y_f32.bin",4*4*128);
++            auto iz_expected=read_f32(idir+"/z_f32.bin",128);
++            auto ih_expected=read_f32(idir+"/hierarchical_f32.bin",4*4*128);
++            auto it_expected=read_f32(idir+"/temporal_f32.bin",4*4*256);
++            auto ip_expected=read_f32(idir+"/params_f32.bin",4*4*384);
++            auto iys_expected=read_f32(idir+"/y_scaled_f32.bin",4*4*128);
++            auto iyh0_expected=read_f32(idir+"/yh0_f32.bin",4*4*128);
++            auto ispatial_expected=read_f32(idir+"/spatial_f32.bin",4*4*256);
++            auto iyh1_expected=read_f32(idir+"/yh1_f32.bin",4*4*128);
++            auto idecoded_expected=read_f32(idir+"/decoded_f32.bin",8*8*256);
++            auto ireconstructed_expected=read_f32(idir+"/reconstructed_f32.bin",64*64*3);
++            auto ibitmap_expected=read_f32(idir+"/bitmap_f32.bin",4*4);
++            auto im0=read_f32(idir+"/mask0_f32.bin",4*4*128),im1=read_f32(idir+"/mask1_f32.bin",4*4*128);
++            // Use the already verified native C++ unshuffle ordering for the fixture input.
++            mage_dcvc_tensor_chw rsrc{3,64,64,ref},csrc{3,64,64,curr};
++            auto ru=mage_dcvc_pixel_unshuffle(rsrc,8),cu=mage_dcvc_pixel_unshuffle(csrc,8);
++            std::unique_ptr<ggml_context,ctx_del> ictx(ggml_init({2ULL*1024*1024*1024,nullptr,true}));
++            ggml_tensor * rin=ggml_new_tensor_4d(ictx.get(),GGML_TYPE_F32,8,8,192,1);ggml_set_input(rin);
++            ggml_tensor * cin=ggml_new_tensor_4d(ictx.get(),GGML_TYPE_F32,8,8,192,1);ggml_set_input(cin);
++            auto ic=inter_context_from_frame(ictx.get(),rin,iw,inter_qp);
++            ggml_tensor * iy=inter_encoder(ictx.get(),cin,ic.ctx,iw,inter_qp);
++            ggml_tensor * iz=inter_hyper_encoder(ictx.get(),iy,iw);
++            ggml_tensor * izh=ggml_clamp(ictx.get(),ggml_round_even(ictx.get(),iz),-128.f,127.f);
++            ggml_tensor * ih=inter_hyper_decoder(ictx.get(),izh,iw);
++            ggml_tensor * it=residual_down2(ictx.get(),ic.ctx_t,iw,"temporal_prior_encoder");
++            ggml_tensor * ip=inter_prior_params(ictx.get(),izh,ic.ctx_t,iw);
++            auto ipv=[&](int start){return ggml_view_4d(ictx.get(),ip,4,4,128,1,ip->nb[1],ip->nb[2],ip->nb[3],start*ip->nb[2]);};
++            ggml_tensor * iqdec=ggml_clamp(ictx.get(),ggml_cont(ictx.get(),ipv(0)),0.5f,1e9f);
++            ggml_tensor * iys=inter_scale_fp16(ictx.get(),iy,iqdec);
++            ggml_tensor * gm0=ggml_new_tensor_4d(ictx.get(),GGML_TYPE_F32,4,4,128,1);ggml_set_input(gm0);
++            ggml_tensor * gm1=ggml_new_tensor_4d(ictx.get(),GGML_TYPE_F32,4,4,128,1);ggml_set_input(gm1);
++            ggml_tensor * iysh=fp16_barrier(ictx.get(),iys);
++            ggml_tensor * ipsh=fp16_barrier(ictx.get(),ip);
++            auto ipshv=[&](int start){return ggml_view_4d(ictx.get(),ipsh,4,4,128,1,ipsh->nb[1],ipsh->nb[2],ipsh->nb[3],start*ipsh->nb[2]);};
++            auto step0=prior_quant_bits(ictx.get(),iysh,ipshv(128),ipshv(256),gm0);
++            step0.yhat=masked_quant_fp16(ictx.get(),iys,ipv(256),gm0);
++            ggml_tensor * isp=inter_spatial_prior(ictx.get(),ggml_concat(ictx.get(),step0.yhat,ipsh,2),iw);
++            auto ispv=[&](int start){return ggml_view_4d(ictx.get(),isp,4,4,128,1,isp->nb[1],isp->nb[2],isp->nb[3],start*isp->nb[2]);};
++            auto step1=prior_quant_bits(ictx.get(),iys,ispv(0),ispv(128),gm1);
++            step1.yhat=masked_quant_fp16(ictx.get(),iys,ispv(128),gm1);
++            ggml_tensor * iyhat=ggml_add(ictx.get(),step0.yhat,step1.yhat);
++            iyhat=ggml_mul(ictx.get(),iyhat,iqdec);
++            ggml_tensor * idecoded=inter_decoder(ictx.get(),iyhat,ic.ctx,iw,inter_qp);
++            ggml_tensor * ireconstructed=inter_reconstruct_frame(ictx.get(),idecoded,iw,inter_qp);
++            auto ifull=inter_bitmap(ictx.get(),cin,ic,gm0,gm1,iw,inter_qp);
++            ggml_cgraph * ig=ggml_new_graph_custom(ictx.get(),65536,false);
++            for(auto * node:{ic.feature,ic.ctx,ic.ctx_t,iy,iz,ih,it,ip,iys,step0.yhat,isp,step1.yhat,idecoded,ireconstructed,ifull.bitmap,ifull.feature})ggml_build_forward_expand(ig,node);
++            std::unique_ptr<ggml_backend_buffer,buffer_del> ib(ggml_backend_alloc_ctx_tensors(ictx.get(),backend.get()));
++            ggml_backend_tensor_set(rin,ru.data.data(),0,ru.data.size()*sizeof(float));
++            ggml_backend_tensor_set(cin,cu.data.data(),0,cu.data.size()*sizeof(float));
++            ggml_backend_tensor_set(gm0,im0.data(),0,im0.size()*sizeof(float));ggml_backend_tensor_set(gm1,im1.data(),0,im1.size()*sizeof(float));
++            compare("DCVC_INTER_FEATURE_TEST",backend.get(),ic.feature,ig,feature_expected);
++            compare("DCVC_INTER_CTX_TEST",backend.get(),ic.ctx,ig,ictx_expected);
++            compare("DCVC_INTER_CTX_T_TEST",backend.get(),ic.ctx_t,ig,ictxt_expected);
++            compare("DCVC_INTER_ENCODER_TEST",backend.get(),iy,ig,iy_expected);
++            compare("DCVC_INTER_HYPER_ENCODER_TEST",backend.get(),iz,ig,iz_expected);
++            compare("DCVC_INTER_HYPER_DECODER_TEST",backend.get(),ih,ig,ih_expected);
++            compare("DCVC_INTER_TEMPORAL_PRIOR_TEST",backend.get(),it,ig,it_expected);
++            compare("DCVC_INTER_PRIOR_PARAMS_TEST",backend.get(),ip,ig,ip_expected);
++            compare("DCVC_INTER_Y_SCALED_TEST",backend.get(),iys,ig,iys_expected);
++            compare("DCVC_INTER_PRIOR_PASS0_TEST",backend.get(),step0.yhat,ig,iyh0_expected);
++            compare("DCVC_INTER_SPATIAL_PRIOR_TEST",backend.get(),isp,ig,ispatial_expected);
++            compare("DCVC_INTER_PRIOR_PASS1_TEST",backend.get(),step1.yhat,ig,iyh1_expected);
++            compare("DCVC_INTER_DECODER_TEST",backend.get(),idecoded,ig,idecoded_expected);
++            compare("DCVC_INTER_RECONSTRUCTION_TEST",backend.get(),ireconstructed,ig,ireconstructed_expected);
++            compare("DCVC_INTER_BITMAP_E2E_TEST",backend.get(),ifull.bitmap,ig,ibitmap_expected);
++            compare_ranking("DCVC_INTER_BITMAP_RANKING_TEST",backend.get(),ifull.bitmap,ig,ibitmap_expected);
++            compare("DCVC_INTER_FEATURE_E2E_TEST",backend.get(),ifull.feature,ig,idecoded_expected);
++            // Isolate the discontinuous rounding stage using exact reference
++            // y/params. Any mismatch here is a graph-semantics bug; agreement
++            // proves upstream numerical drift crossed a half-integer boundary.
++            std::unique_ptr<ggml_context,ctx_del> rqctx(ggml_init({64*1024*1024,nullptr,true}));
++            ggml_tensor * ry=ggml_new_tensor_4d(rqctx.get(),GGML_TYPE_F32,4,4,128,1);ggml_set_input(ry);
++            ggml_tensor * rp=ggml_new_tensor_4d(rqctx.get(),GGML_TYPE_F32,4,4,384,1);ggml_set_input(rp);
++            ggml_tensor * rm=ggml_new_tensor_4d(rqctx.get(),GGML_TYPE_F32,4,4,128,1);ggml_set_input(rm);
++            auto rpv=[&](int start){return ggml_view_4d(rqctx.get(),rp,4,4,128,1,rp->nb[1],rp->nb[2],rp->nb[3],start*rp->nb[2]);};
++            ggml_tensor * rys=inter_scale_fp16(rqctx.get(),ry,ggml_clamp(rqctx.get(),ggml_cont(rqctx.get(),rpv(0)),.5f,1e9f));
++            auto rstep=prior_quant_bits(rqctx.get(),rys,rpv(128),rpv(256),rm);
++            rstep.yhat=masked_quant_fp16(rqctx.get(),rys,rpv(256),rm);
++            ggml_cgraph * rqg=ggml_new_graph_custom(rqctx.get(),4096,false);ggml_build_forward_expand(rqg,rstep.yhat);
++            std::unique_ptr<ggml_backend_buffer,buffer_del> rqb(ggml_backend_alloc_ctx_tensors(rqctx.get(),backend.get()));
++            ggml_backend_tensor_set(ry,iy_expected.data(),0,iy_expected.size()*sizeof(float));
++            ggml_backend_tensor_set(rp,ip_expected.data(),0,ip_expected.size()*sizeof(float));
++            ggml_backend_tensor_set(rm,im0.data(),0,im0.size()*sizeof(float));
++            compare("DCVC_INTER_PRIOR_PASS0_EXACT_INPUT_TEST",backend.get(),rstep.yhat,rqg,iyh0_expected);
++            auto ynative=read_f16(idir+"/y_native.bin",2048),pnative=read_f16(idir+"/params_native.bin",6144);
++            std::unique_ptr<ggml_context,ctx_del> nhctx(ggml_init({64*1024*1024,nullptr,true}));
++            ggml_tensor * ny=ggml_new_tensor_4d(nhctx.get(),GGML_TYPE_F16,4,4,128,1);ggml_set_input(ny);
++            ggml_tensor * np=ggml_new_tensor_4d(nhctx.get(),GGML_TYPE_F16,4,4,384,1);ggml_set_input(np);
++            ggml_tensor * nm=ggml_new_tensor_4d(nhctx.get(),GGML_TYPE_F16,4,4,128,1);ggml_set_input(nm);
++            auto npv=[&](int start){return ggml_view_4d(nhctx.get(),np,4,4,128,1,np->nb[1],np->nb[2],np->nb[3],start*np->nb[2]);};
++            ggml_tensor * nys=inter_scale_fp16(nhctx.get(),ny,ggml_clamp(nhctx.get(),ggml_cont(nhctx.get(),npv(0)),.5f,1e9f));
++            ggml_tensor * nyhat=masked_quant_fp16(nhctx.get(),nys,npv(256),nm);
++            ggml_cgraph * nhg=ggml_new_graph_custom(nhctx.get(),4096,false);ggml_build_forward_expand(nhg,nyhat);
++            std::unique_ptr<ggml_backend_buffer,buffer_del> nhb(ggml_backend_alloc_ctx_tensors(nhctx.get(),backend.get()));
++            ggml_backend_tensor_set(ny,ynative.data(),0,ynative.size()*2);ggml_backend_tensor_set(np,pnative.data(),0,pnative.size()*2);
++            std::vector<uint16_t> mh(im0.size());for(size_t j=0;j<mh.size();++j)mh[j]=im0[j]?0x3c00:0;
++            ggml_backend_tensor_set(nm,mh.data(),0,mh.size()*2);
++            compare("DCVC_INTER_PRIOR_PASS0_NATIVE_F16_INPUT_TEST",backend.get(),nyhat,nhg,iyh0_expected);
++
++            if(argc==7){
++                const std::string sdir=argv[6];
++                auto rgb=read_u8(sdir+"/frames_rgb_u8.bin",3*64*64*3);
++                auto expected_bm=read_f32(sdir+"/bitmaps_f32.bin",3*16);
++                auto expected_ref0=read_f32(sdir+"/ref_0_f32.bin",3*64*64);
++                auto exact_curr1=read_f32("../benchmarks/reference/dcvc_inter_sequence_p1_exactref_f16/curr_f32.bin",3*64*64);
++                auto exact_bm1=read_f32("../benchmarks/reference/dcvc_inter_sequence_p1_exactref_f16/bitmap_f32.bin",16);
++                auto yuv0=mage_dcvc_rgb_to_ycbcr_replicate(rgb.data(),64,64,64);
++                auto yuv1=mage_dcvc_rgb_to_ycbcr_replicate(rgb.data()+64*64*3,64,64,64);
++                auto yuv2=mage_dcvc_rgb_to_ycbcr_replicate(rgb.data()+2*64*64*3,64,64,64);
++                auto u0=mage_dcvc_pixel_unshuffle(yuv0,8),u1=mage_dcvc_pixel_unshuffle(yuv1,8),u2=mage_dcvc_pixel_unshuffle(yuv2,8);
++                mage_dcvc_tensor_chw curr1chw{3,64,64,exact_curr1};auto u1exact=mage_dcvc_pixel_unshuffle(curr1chw,8);
++                auto masks4=mage_dcvc_spatial_masks(256,4,4,4),masks2=mage_dcvc_spatial_masks(128,4,4,2);
++                struct frame_result { std::vector<float> bitmap, state; };
++                auto run_i=[&](const mage_dcvc_tensor_chw & input)->frame_result{
++                    std::unique_ptr<ggml_context,ctx_del> c(ggml_init({2ULL*1024*1024*1024,nullptr,true}));
++                    auto * in=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,8,8,192,1);ggml_set_input(in);
++                    ggml_tensor * mm[4];for(int i=0;i<4;++i){mm[i]=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(mm[i]);}
++                    auto result=intra_bitmap(c.get(),fp16_barrier(c.get(),in),mm,w,42);
++                    ggml_cgraph * g=ggml_new_graph_custom(c.get(),131072,false);ggml_build_forward_expand(g,result.bitmap);ggml_build_forward_expand(g,result.x_hat);
++                    std::unique_ptr<ggml_backend_buffer,buffer_del> b(ggml_backend_alloc_ctx_tensors(c.get(),backend.get()));
++                    ggml_backend_tensor_set(in,input.data.data(),0,input.data.size()*4);for(int i=0;i<4;++i)ggml_backend_tensor_set(mm[i],masks4[i].data.data(),0,masks4[i].data.size()*4);
++                    if(ggml_backend_graph_compute(backend.get(),g)!=GGML_STATUS_SUCCESS)throw std::runtime_error("sequence I compute failed");
++                    frame_result out{std::vector<float>(16),std::vector<float>(3*64*64)};ggml_backend_tensor_get(result.bitmap,out.bitmap.data(),0,out.bitmap.size()*4);ggml_backend_tensor_get(result.x_hat,out.state.data(),0,out.state.size()*4);return out;
++                };
++                auto run_p=[&](const std::vector<float> & state,bool state_is_feature,const mage_dcvc_tensor_chw & input,int qp)->frame_result{
++                    std::unique_ptr<ggml_context,ctx_del> c(ggml_init({2ULL*1024*1024*1024,nullptr,true}));
++                    auto * in=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,8,8,192,1);ggml_set_input(in);
++                    ggml_tensor * st=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,8,8,state_is_feature?256:192,1);ggml_set_input(st);
++                    ggml_tensor * m0=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,4,4,128,1);ggml_set_input(m0);ggml_tensor * m1=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,4,4,128,1);ggml_set_input(m1);
++                    auto rc=state_is_feature?inter_context_from_feature(c.get(),fp16_barrier(c.get(),st),iw,qp):inter_context_from_frame(c.get(),fp16_barrier(c.get(),st),iw,qp);
++                    auto result=inter_bitmap(c.get(),fp16_barrier(c.get(),in),rc,m0,m1,iw,qp);
++                    ggml_cgraph * g=ggml_new_graph_custom(c.get(),131072,false);ggml_build_forward_expand(g,result.bitmap);ggml_build_forward_expand(g,result.feature);
++                    std::unique_ptr<ggml_backend_buffer,buffer_del> b(ggml_backend_alloc_ctx_tensors(c.get(),backend.get()));
++                    ggml_backend_tensor_set(in,input.data.data(),0,input.data.size()*4);ggml_backend_tensor_set(st,state.data(),0,state.size()*4);ggml_backend_tensor_set(m0,masks2[0].data.data(),0,masks2[0].data.size()*4);ggml_backend_tensor_set(m1,masks2[1].data.data(),0,masks2[1].data.size()*4);
++                    if(ggml_backend_graph_compute(backend.get(),g)!=GGML_STATUS_SUCCESS)throw std::runtime_error("sequence P compute failed");
++                    frame_result out{std::vector<float>(16),std::vector<float>(256*8*8)};ggml_backend_tensor_get(result.bitmap,out.bitmap.data(),0,out.bitmap.size()*4);ggml_backend_tensor_get(result.feature,out.state.data(),0,out.state.size()*4);return out;
++                };
++                auto si=run_i(u0);auto sp1=run_p(mage_dcvc_pixel_unshuffle({3,64,64,si.state},8).data,false,u1,50);auto sp2=run_p(sp1.state,true,u2,42);
++                auto exact_ref_u=mage_dcvc_pixel_unshuffle({3,64,64,expected_ref0},8);
++                auto sp1_exact=run_p(exact_ref_u.data,false,u1,50);
++                auto report_cpu=[&](const char * label,const std::vector<float> & a,size_t off){double s=0,r=0,m=0;for(size_t i=0;i<a.size();++i){double d=a[i]-expected_bm[off+i];s+=d*d;r+=expected_bm[off+i]*expected_bm[off+i];m=std::max(m,std::abs(d));}std::cout<<label<<" n="<<a.size()<<" rmse="<<std::sqrt(s/a.size())<<" max_abs="<<m<<" rel_l2="<<std::sqrt(s/r)<<"\n";};
++                report_cpu("DCVC_STREAM_I_BITMAP_TEST",si.bitmap,0);report_cpu("DCVC_STREAM_P1_BITMAP_TEST",sp1.bitmap,16);report_cpu("DCVC_STREAM_P2_BITMAP_TEST",sp2.bitmap,32);
++                report_cpu("DCVC_STREAM_P1_EXACT_REF_TEST",sp1_exact.bitmap,16);
++                std::unique_ptr<ggml_context,ctx_del> sqctx(ggml_init({4ULL*1024*1024*1024,nullptr,true}));
++                auto input=[&](){auto * t=ggml_new_tensor_4d(sqctx.get(),GGML_TYPE_F32,8,8,192,1);ggml_set_input(t);return t;};
++                ggml_tensor * s0raw=input(),* s1raw=input(),* s2raw=input();
++                ggml_tensor * s1exactraw=input();
++                ggml_tensor * ref0raw=ggml_new_tensor_4d(sqctx.get(),GGML_TYPE_F32,64,64,3,1);ggml_set_input(ref0raw);
++                ggml_tensor * s0=fp16_barrier(sqctx.get(),s0raw),* s1=fp16_barrier(sqctx.get(),s1raw),* s2=fp16_barrier(sqctx.get(),s2raw);
++                ggml_tensor * s1exact=fp16_barrier(sqctx.get(),s1exactraw);
++                ggml_tensor * sm4[4];for(int i=0;i<4;++i){sm4[i]=ggml_new_tensor_4d(sqctx.get(),GGML_TYPE_F32,4,4,256,1);ggml_set_input(sm4[i]);}
++                ggml_tensor * sm20=ggml_new_tensor_4d(sqctx.get(),GGML_TYPE_F32,4,4,128,1);ggml_set_input(sm20);
++                ggml_tensor * sm21=ggml_new_tensor_4d(sqctx.get(),GGML_TYPE_F32,4,4,128,1);ggml_set_input(sm21);
++                auto fi=intra_bitmap(sqctx.get(),s0,sm4,w,42);
++                auto ref1=inter_context_from_frame(sqctx.get(),pixel_unshuffle(sqctx.get(),fi.x_hat,8),iw,50);
++                auto fp1=inter_bitmap(sqctx.get(),s1,ref1,sm20,sm21,iw,50); // frame 1: fa_idx=1, qp_shift=8
++                auto ref1_exact=inter_context_from_frame(sqctx.get(),pixel_unshuffle(sqctx.get(),fp16_barrier(sqctx.get(),ref0raw),8),iw,50);
++                auto fp1_exact=inter_bitmap(sqctx.get(),s1,ref1_exact,sm20,sm21,iw,50);
++                auto fp1_both_exact=inter_bitmap(sqctx.get(),s1exact,ref1_exact,sm20,sm21,iw,50);
++                auto ref2=inter_context_from_feature(sqctx.get(),fp1.feature,iw,42);
++                auto fp2=inter_bitmap(sqctx.get(),s2,ref2,sm20,sm21,iw,42);
++                ggml_cgraph * sg=ggml_new_graph_custom(sqctx.get(),262144,false);
++                for(auto * n:{fi.bitmap,fp1.bitmap,fp1_exact.bitmap,fp1_both_exact.bitmap,fp2.bitmap})ggml_build_forward_expand(sg,n);
++                std::unique_ptr<ggml_backend_buffer,buffer_del> sb(ggml_backend_alloc_ctx_tensors(sqctx.get(),backend.get()));
++                ggml_backend_tensor_set(s0raw,u0.data.data(),0,u0.data.size()*4);ggml_backend_tensor_set(s1raw,u1.data.data(),0,u1.data.size()*4);ggml_backend_tensor_set(s2raw,u2.data.data(),0,u2.data.size()*4);
++                ggml_backend_tensor_set(s1exactraw,u1exact.data.data(),0,u1exact.data.size()*4);
++                ggml_backend_tensor_set(ref0raw,expected_ref0.data(),0,expected_ref0.size()*4);
++                for(int i=0;i<4;++i)ggml_backend_tensor_set(sm4[i],masks4[i].data.data(),0,masks4[i].data.size()*4);
++                ggml_backend_tensor_set(sm20,masks2[0].data.data(),0,masks2[0].data.size()*4);ggml_backend_tensor_set(sm21,masks2[1].data.data(),0,masks2[1].data.size()*4);
++                compare("DCVC_SEQUENCE_I_BITMAP_TEST",backend.get(),fi.bitmap,sg,{expected_bm.begin(),expected_bm.begin()+16});
++                compare("DCVC_SEQUENCE_I_XHAT_TEST",backend.get(),fi.x_hat,sg,expected_ref0);
++                compare("DCVC_SEQUENCE_P1_BITMAP_TEST",backend.get(),fp1.bitmap,sg,{expected_bm.begin()+16,expected_bm.begin()+32});
++                compare("DCVC_SEQUENCE_P1_EXACT_REF_TEST",backend.get(),fp1_exact.bitmap,sg,{expected_bm.begin()+16,expected_bm.begin()+32});
++                compare("DCVC_SEQUENCE_P1_EXACT_IO_TEST",backend.get(),fp1_both_exact.bitmap,sg,{expected_bm.begin()+16,expected_bm.begin()+32});
++                compare("DCVC_SEQUENCE_P1_EXACT_IO_OWNREF_TEST",backend.get(),fp1_both_exact.bitmap,sg,exact_bm1);
++                compare("DCVC_SEQUENCE_P2_BITMAP_TEST",backend.get(),fp2.bitmap,sg,{expected_bm.begin()+32,expected_bm.end()});
++            }
++        }
++        return 0;
++    }catch(const std::exception & e){std::cerr<<"DCVC_BLOCK_ERROR "<<e.what()<<"\n";return 1;}
++}
++#endif
+diff --git a/examples/mage-codec-stream/mage-dcvc-loader-test.cpp b/examples/mage-codec-stream/mage-dcvc-loader-test.cpp
+new file mode 100644
+index 000000000..214cbab6c
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-dcvc-loader-test.cpp
+@@ -0,0 +1,107 @@
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "gguf.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <fstream>
++#include <iostream>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++struct gguf_deleter { void operator()(gguf_context * p) const { gguf_free(p); } };
++struct ggml_deleter { void operator()(ggml_context * p) const { ggml_free(p); } };
++struct backend_deleter { void operator()(ggml_backend * p) const { ggml_backend_free(p); } };
++struct buffer_deleter { void operator()(ggml_backend_buffer * p) const { ggml_backend_buffer_free(p); } };
++
++static std::string get_string(const gguf_context * ctx, const char * key) {
++    const int64_t id = gguf_find_key(ctx, key);
++    if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_STRING) {
++        throw std::runtime_error(std::string("missing string metadata: ") + key);
++    }
++    return gguf_get_val_str(ctx, id);
++}
++
++int main(int argc, char ** argv) {
++    if (argc != 2 && argc != 3) {
++        std::cerr << "usage: " << argv[0] << " MODEL.gguf [DEVICE, default Vulkan0]\n";
++        return 2;
++    }
++    try {
++        ggml_context * meta_raw = nullptr;
++        gguf_init_params init { true, &meta_raw };
++        std::unique_ptr<gguf_context, gguf_deleter> gguf(gguf_init_from_file(argv[1], init));
++        std::unique_ptr<ggml_context, ggml_deleter> meta(meta_raw);
++        if (!gguf || !meta) throw std::runtime_error("GGUF metadata load failed");
++        if (get_string(gguf.get(), "general.architecture") != "mage_dcvc_rt") {
++            throw std::runtime_error("not a Mage DCVC-RT GGUF");
++        }
++        const std::string component = get_string(gguf.get(), "mage_dcvc_rt.component");
++        const std::string device_name = argc == 3 ? argv[2] : "Vulkan0";
++        ggml_backend_dev_t dev = ggml_backend_dev_by_name(device_name.c_str());
++        if (!dev) throw std::runtime_error("backend device not found: " + device_name);
++        std::unique_ptr<ggml_backend, backend_deleter> backend(ggml_backend_dev_init(dev, nullptr));
++        if (!backend) throw std::runtime_error("backend initialization failed");
++
++        const int64_t n = gguf_get_n_tensors(gguf.get());
++        ggml_init_params data_params {
++            static_cast<size_t>(n + 1) * ggml_tensor_overhead(), nullptr, true
++        };
++        std::unique_ptr<ggml_context, ggml_deleter> data(ggml_init(data_params));
++        if (!data) throw std::runtime_error("data context creation failed");
++        std::unordered_map<std::string, size_t> offsets;
++        std::vector<ggml_tensor *> tensors;
++        tensors.reserve(n);
++        size_t total_bytes = 0;
++        for (int64_t i = 0; i < n; ++i) {
++            const char * name = gguf_get_tensor_name(gguf.get(), i);
++            ggml_tensor * src = ggml_get_tensor(meta.get(), name);
++            if (!src) throw std::runtime_error(std::string("missing metadata tensor: ") + name);
++            ggml_tensor * dst = ggml_dup_tensor(data.get(), src);
++            ggml_set_name(dst, name);
++            offsets.emplace(name, gguf_get_data_offset(gguf.get()) + gguf_get_tensor_offset(gguf.get(), i));
++            tensors.push_back(dst);
++            total_bytes += ggml_nbytes(dst);
++        }
++        std::unique_ptr<ggml_backend_buffer, buffer_deleter> buffer(
++            ggml_backend_alloc_ctx_tensors(data.get(), backend.get()));
++        if (!buffer) throw std::runtime_error("device weight allocation failed");
++        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++        std::ifstream file(argv[1], std::ios::binary);
++        if (!file) throw std::runtime_error("cannot reopen GGUF data");
++        std::vector<uint8_t> staging;
++        for (ggml_tensor * tensor : tensors) {
++            const size_t bytes = ggml_nbytes(tensor);
++            staging.resize(bytes);
++            file.seekg(static_cast<std::streamoff>(offsets.at(tensor->name)));
++            file.read(reinterpret_cast<char *>(staging.data()), bytes);
++            if (file.gcount() != static_cast<std::streamsize>(bytes)) {
++                throw std::runtime_error(std::string("short read: ") + tensor->name);
++            }
++            ggml_backend_tensor_set(tensor, staging.data(), 0, bytes);
++        }
++        ggml_backend_synchronize(backend.get());
++
++        // Read back both ends of the allocation and compare byte-for-byte.
++        for (ggml_tensor * tensor : { tensors.front(), tensors.back() }) {
++            const size_t bytes = ggml_nbytes(tensor);
++            std::vector<uint8_t> expected(bytes), actual(bytes);
++            file.clear();
++            file.seekg(static_cast<std::streamoff>(offsets.at(tensor->name)));
++            file.read(reinterpret_cast<char *>(expected.data()), bytes);
++            ggml_backend_tensor_get(tensor, actual.data(), 0, bytes);
++            if (expected != actual) throw std::runtime_error(std::string("device readback mismatch: ") + tensor->name);
++        }
++        std::cout << "DCVC_LOADER_OK component=" << component
++                  << " device=" << device_name << " tensors=" << n
++                  << " bytes=" << total_bytes << "\n";
++        return 0;
++    } catch (const std::exception & error) {
++        std::cerr << "DCVC_LOADER_ERROR " << error.what() << "\n";
++        return 1;
++    }
++}
+diff --git a/examples/mage-codec-stream/mage-dcvc-primitives-test.cpp b/examples/mage-codec-stream/mage-dcvc-primitives-test.cpp
+new file mode 100644
+index 000000000..41a998f6b
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-dcvc-primitives-test.cpp
+@@ -0,0 +1,97 @@
++#include "mage-dcvc-primitives.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++
++int main() {
++    // Non-multiple dimensions verify both color conversion and edge replication.
++    constexpr int h = 3, w = 5;
++    std::vector<uint8_t> rgb(static_cast<size_t>(h)*w*3);
++    for (size_t i=0;i<rgb.size();++i) rgb[i]=static_cast<uint8_t>((i*37+11)%256);
++    auto out=mage_dcvc_rgb_to_ycbcr_replicate(rgb.data(),h,w,4);
++    if(out.channels!=3||out.height!=4||out.width!=8)throw std::runtime_error("bad padded shape");
++    const size_t plane=32;
++    // Bottom-right padded sample must equal the original bottom-right sample.
++    for(int c=0;c<3;++c){
++        const float a=out.data[static_cast<size_t>(c)*plane+3*8+7];
++        const float b=out.data[static_cast<size_t>(c)*plane+2*8+4];
++        if(a!=b)throw std::runtime_error("replicate padding mismatch");
++    }
++    // Independent double-precision reference for the first pixel.
++    const double r=rgb[0]/255.0,g=rgb[1]/255.0,b=rgb[2]/255.0;
++    const double y=.2126*r+.7152*g+.0722*b;
++    const double cb=.5*(b-y)/(1-.0722)+.5,cr=.5*(r-y)/(1-.2126)+.5;
++    if(std::abs(out.data[0]-y)>2e-7||std::abs(out.data[plane]-cb)>2e-7||std::abs(out.data[2*plane]-cr)>2e-7)
++        throw std::runtime_error("BT.709 conversion mismatch");
++    mage_dcvc_tensor_chw src{3,8,16,std::vector<float>(3*8*16)};
++    for(size_t i=0;i<src.data.size();++i)src.data[i]=static_cast<float>(i);
++    auto u8=mage_dcvc_pixel_unshuffle(src,8);
++    if(u8.channels!=192||u8.height!=1||u8.width!=2)throw std::runtime_error("pixel-unshuffle shape");
++    // Explicit PyTorch order spot checks, including channel boundary.
++    if(u8.data[0]!=0||u8.data[1]!=8||u8.data[63*2]!=119||u8.data[64*2]!=128)
++        throw std::runtime_error("pixel-unshuffle indexing");
++    auto roundtrip=mage_dcvc_pixel_shuffle(u8,8);
++    if(roundtrip.channels!=src.channels||roundtrip.height!=src.height||roundtrip.width!=src.width||roundtrip.data!=src.data)
++        throw std::runtime_error("pixel shuffle/unshuffle roundtrip");
++    mage_dcvc_tensor_chw sub{16,2,3,std::vector<float>(16*2*3)};
++    for(size_t i=0;i<sub.data.size();++i)sub.data[i]=static_cast<float>(i);
++    auto s2=mage_dcvc_pixel_shuffle(sub,2);
++    auto u2=mage_dcvc_pixel_unshuffle(s2,2);
++    if(u2.data!=sub.data)throw std::runtime_error("pixel shuffle factor-2 roundtrip");
++    std::vector<float> activation{-20.f,-1.f,0.f,1.f,20.f};
++    mage_dcvc_wsilu_inplace(activation);
++    for(size_t i=0;i<activation.size();++i){
++        const double x=std::vector<double>{-20.,-1.,0.,1.,20.}[i];
++        const double ref=x/(1.0+std::exp(-4.0*x));
++        if(std::abs(activation[i]-ref)>2e-6)throw std::runtime_error("WSiLU mismatch");
++    }
++    mage_dcvc_tensor_chw chunk{4,1,2,{-1.f,2.f,0.f,1.f,3.f,-2.f,1.f,-3.f}};
++    auto added=mage_dcvc_wsilu_chunk_add(chunk);
++    if(added.channels!=2||added.height!=1||added.width!=2)throw std::runtime_error("WSiLUChunkAdd shape");
++    for(int c=0;c<2;++c)for(int i=0;i<2;++i){
++        const float a=chunk.data[c*2+i],b=chunk.data[(c+2)*2+i];
++        const double ref=a/(1+std::exp(-4.0*a))+b/(1+std::exp(-4.0*b));
++        if(std::abs(added.data[c*2+i]-ref)>2e-6)throw std::runtime_error("WSiLUChunkAdd value");
++    }
++    for(int parts : {2,4}) {
++        auto masks=mage_dcvc_spatial_masks(8,3,5,parts);
++        for(size_t i=0;i<masks[0].data.size();++i){
++            float sum=0; for(const auto & mask:masks)sum+=mask.data[i];
++            if(sum!=1.f)throw std::runtime_error("spatial masks are not complementary");
++        }
++    }
++    auto m4=mage_dcvc_spatial_masks(4,2,2,4);
++    // First pass channel groups select TL, TR, BL, BR respectively.
++    for(int c=0;c<4;++c)for(int y0=0;y0<2;++y0)for(int x0=0;x0<2;++x0){
++        const float expected=(2*y0+x0)==c?1.f:0.f;
++        if(m4[0].data[(c*2+y0)*2+x0]!=expected)throw std::runtime_error("4x mask ordering");
++    }
++    mage_dcvc_tensor_chw qsrc{2,1,2,{1.6f,-2.7f,200.f,4.f}};
++    mage_dcvc_tensor_chw qscale{2,1,2,{1.f,.2f,20.f,.01f}};
++    mage_dcvc_tensor_chw qmean{2,1,2,{.2f,.3f,70.f,-1.f}};
++    mage_dcvc_tensor_chw qmask{2,1,2,{1.f,0.f,1.f,0.f}};
++    auto quant=mage_dcvc_process_with_mask(qsrc,qscale,qmean,qmask);
++    const std::vector<float> want_q{1.f,0.f,127.f,0.f},want_hat{1.2f,0.f,197.f,0.f};
++    if(quant.quantized.data!=want_q||quant.reconstructed.data!=want_hat)
++        throw std::runtime_error("masked quantization mismatch");
++    // PyTorch uses banker's rounding for exact halfway cases.
++    mage_dcvc_tensor_chw ties{1,1,6,{.5f,1.5f,2.5f,-.5f,-1.5f,-2.5f}};
++    mage_dcvc_tensor_chw zeros{1,1,6,std::vector<float>(6)},ones{1,1,6,std::vector<float>(6,1.f)};
++    auto tie_quant=mage_dcvc_process_with_mask(ties,ones,zeros,ones);
++    if(tie_quant.quantized.data!=std::vector<float>({0.f,2.f,2.f,0.f,-2.f,-2.f}))
++        throw std::runtime_error("round-to-nearest-even mismatch");
++    auto bits=mage_dcvc_gaussian_bits(quant.quantized,quant.scales);
++    for(size_t i=0;i<bits.data.size();++i){
++        const double qq=quant.quantized.data[i],ss=std::clamp<double>(quant.scales.data[i],.11,16.);
++        const double p=.5*std::erf((qq+.5)/(std::sqrt(2.)*ss))-.5*std::erf((qq-.5)/(std::sqrt(2.)*ss));
++        const double ref=-std::log2(std::max(p,1e-9));
++        if(std::abs(bits.data[i]-ref)>2e-6)throw std::runtime_error("Gaussian bits mismatch");
++    }
++    std::cout<<"DCVC_PRIMITIVES_OK ycbcr=3x4x8 unshuffle8=192x1x2 shuffle2=4x4x6"
++             <<" wsilu=ok masks=2x/4x quant=ok gaussian=ok\n";
++}
+diff --git a/examples/mage-codec-stream/mage-dcvc-primitives.cpp b/examples/mage-codec-stream/mage-dcvc-primitives.cpp
+new file mode 100644
+index 000000000..dece7503b
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-dcvc-primitives.cpp
+@@ -0,0 +1,168 @@
++#include "mage-dcvc-primitives.h"
++
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++
++mage_dcvc_tensor_chw mage_dcvc_rgb_to_ycbcr_replicate(
++        const uint8_t * rgb, int height, int width, int multiple) {
++    if (!rgb || height <= 0 || width <= 0 || multiple <= 0) {
++        throw std::invalid_argument("invalid DCVC RGB input");
++    }
++    const int padded_h = (height + multiple - 1) / multiple * multiple;
++    const int padded_w = (width  + multiple - 1) / multiple * multiple;
++    mage_dcvc_tensor_chw out { 3, padded_h, padded_w,
++        std::vector<float>(static_cast<size_t>(3) * padded_h * padded_w) };
++    constexpr float kr = 0.2126f;
++    constexpr float kg = 0.7152f;
++    constexpr float kb = 0.0722f;
++    const size_t plane = static_cast<size_t>(padded_h) * padded_w;
++    for (int py = 0; py < padded_h; ++py) {
++        const int sy = std::min(py, height - 1);
++        for (int px = 0; px < padded_w; ++px) {
++            const int sx = std::min(px, width - 1);
++            const uint8_t * pixel = rgb + (static_cast<size_t>(sy) * width + sx) * 3;
++            const float r = pixel[0] * (1.0f / 255.0f);
++            const float g = pixel[1] * (1.0f / 255.0f);
++            const float b = pixel[2] * (1.0f / 255.0f);
++            const float y = kr*r + kg*g + kb*b;
++            const float cb = std::clamp(0.5f * (b-y) / (1.0f-kb) + 0.5f, 0.0f, 1.0f);
++            const float cr = std::clamp(0.5f * (r-y) / (1.0f-kr) + 0.5f, 0.0f, 1.0f);
++            const size_t i = static_cast<size_t>(py) * padded_w + px;
++            out.data[i] = std::clamp(y, 0.0f, 1.0f);
++            out.data[plane+i] = cb;
++            out.data[2*plane+i] = cr;
++        }
++    }
++    return out;
++}
++
++void mage_dcvc_wsilu_inplace(std::vector<float> & values) {
++    for (float & x : values) x = x / (1.0f + std::exp(-4.0f*x));
++}
++
++mage_dcvc_tensor_chw mage_dcvc_wsilu_chunk_add(const mage_dcvc_tensor_chw & input) {
++    if (input.channels <= 0 || input.channels % 2 || input.height <= 0 || input.width <= 0 ||
++            input.data.size() != static_cast<size_t>(input.channels)*input.height*input.width) {
++        throw std::invalid_argument("invalid WSiLUChunkAdd input");
++    }
++    const int oc=input.channels/2;
++    const size_t plane=static_cast<size_t>(input.height)*input.width;
++    mage_dcvc_tensor_chw out{oc,input.height,input.width,std::vector<float>(static_cast<size_t>(oc)*plane)};
++    for(int c=0;c<oc;++c)for(size_t i=0;i<plane;++i){
++        const float a=input.data[static_cast<size_t>(c)*plane+i];
++        const float b=input.data[static_cast<size_t>(c+oc)*plane+i];
++        out.data[static_cast<size_t>(c)*plane+i]=
++            a/(1.0f+std::exp(-4.0f*a))+b/(1.0f+std::exp(-4.0f*b));
++    }
++    return out;
++}
++
++mage_dcvc_tensor_chw mage_dcvc_pixel_unshuffle(
++        const mage_dcvc_tensor_chw & input, int factor) {
++    if (factor <= 0 || input.channels <= 0 || input.height % factor || input.width % factor ||
++            input.data.size() != static_cast<size_t>(input.channels)*input.height*input.width) {
++        throw std::invalid_argument("invalid pixel-unshuffle input");
++    }
++    const int oh=input.height/factor, ow=input.width/factor, oc=input.channels*factor*factor;
++    mage_dcvc_tensor_chw out{oc,oh,ow,std::vector<float>(static_cast<size_t>(oc)*oh*ow)};
++    // PyTorch PixelUnshuffle channel order: c*r*r + dy*r + dx.
++    for(int c=0;c<input.channels;++c)for(int dy=0;dy<factor;++dy)for(int dx=0;dx<factor;++dx){
++        const int co=(c*factor+dy)*factor+dx;
++        for(int y=0;y<oh;++y)for(int x=0;x<ow;++x)
++            out.data[(static_cast<size_t>(co)*oh+y)*ow+x]=
++                input.data[(static_cast<size_t>(c)*input.height+y*factor+dy)*input.width+x*factor+dx];
++    }
++    return out;
++}
++
++mage_dcvc_tensor_chw mage_dcvc_pixel_shuffle(
++        const mage_dcvc_tensor_chw & input, int factor) {
++    if (factor <= 0 || input.channels <= 0 || input.channels % (factor*factor) ||
++            input.data.size() != static_cast<size_t>(input.channels)*input.height*input.width) {
++        throw std::invalid_argument("invalid pixel-shuffle input");
++    }
++    const int oc=input.channels/(factor*factor),oh=input.height*factor,ow=input.width*factor;
++    mage_dcvc_tensor_chw out{oc,oh,ow,std::vector<float>(static_cast<size_t>(oc)*oh*ow)};
++    for(int c=0;c<oc;++c)for(int y=0;y<oh;++y)for(int x=0;x<ow;++x){
++        const int ci=(c*factor+y%factor)*factor+x%factor;
++        out.data[(static_cast<size_t>(c)*oh+y)*ow+x]=
++            input.data[(static_cast<size_t>(ci)*input.height+y/factor)*input.width+x/factor];
++    }
++    return out;
++}
++
++static void require_same_shape(const mage_dcvc_tensor_chw & a, const mage_dcvc_tensor_chw & b) {
++    if (a.channels != b.channels || a.height != b.height || a.width != b.width ||
++            a.data.size() != b.data.size()) {
++        throw std::invalid_argument("DCVC tensor shape mismatch");
++    }
++}
++
++std::vector<mage_dcvc_tensor_chw> mage_dcvc_spatial_masks(
++        int channels, int height, int width, int parts) {
++    if (channels <= 0 || height <= 0 || width <= 0 || (parts != 2 && parts != 4) || channels % parts) {
++        throw std::invalid_argument("invalid DCVC spatial-mask shape");
++    }
++    std::vector<mage_dcvc_tensor_chw> out;
++    out.reserve(parts);
++    for (int p = 0; p < parts; ++p) {
++        out.push_back({channels, height, width,
++            std::vector<float>(static_cast<size_t>(channels)*height*width)});
++    }
++    // These permutations are a direct expansion of get_mask_2x/get_mask_4x.
++    constexpr int permutation4[4][4] = {
++        {0, 1, 2, 3}, {3, 2, 1, 0}, {2, 3, 0, 1}, {1, 0, 3, 2}
++    };
++    for (int c = 0; c < channels; ++c) {
++        const int group = c / (channels / parts);
++        for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
++            const int spatial = parts == 4 ? 2*(y & 1) + (x & 1) : ((x ^ y) & 1);
++            for (int p = 0; p < parts; ++p) {
++                const int selected = parts == 4 ? permutation4[p][group] : (group ^ p);
++                if (spatial == selected) {
++                    out[p].data[(static_cast<size_t>(c)*height+y)*width+x] = 1.0f;
++                }
++            }
++        }
++    }
++    return out;
++}
++
++mage_dcvc_masked_quant mage_dcvc_process_with_mask(
++        const mage_dcvc_tensor_chw & y, const mage_dcvc_tensor_chw & scales,
++        const mage_dcvc_tensor_chw & means, const mage_dcvc_tensor_chw & mask) {
++    require_same_shape(y, scales); require_same_shape(y, means); require_same_shape(y, mask);
++    mage_dcvc_masked_quant out;
++    out.residual = out.quantized = out.reconstructed = out.scales =
++        {y.channels, y.height, y.width, std::vector<float>(y.data.size())};
++    for (size_t i = 0; i < y.data.size(); ++i) {
++        const float m = mask.data[i];
++        const float mean = means.data[i]*m;
++        const float residual = (y.data[i]-mean)*m;
++        // torch.round uses IEEE-754 round-to-nearest-even. std::round instead
++        // rounds halfway cases away from zero and can change the entropy symbol.
++        const float q = std::clamp(std::nearbyint(residual), -128.0f, 127.0f);
++        out.residual.data[i] = residual;
++        out.quantized.data[i] = q;
++        out.reconstructed.data[i] = q + mean;
++        out.scales.data[i] = scales.data[i]*m;
++    }
++    return out;
++}
++
++mage_dcvc_tensor_chw mage_dcvc_gaussian_bits(
++        const mage_dcvc_tensor_chw & quantized, const mage_dcvc_tensor_chw & scales) {
++    require_same_shape(quantized, scales);
++    mage_dcvc_tensor_chw out{quantized.channels, quantized.height, quantized.width,
++        std::vector<float>(quantized.data.size())};
++    constexpr double inv_sqrt2 = 0.70710678118654752440;
++    for (size_t i = 0; i < out.data.size(); ++i) {
++        const double q = quantized.data[i];
++        const double s = std::clamp<double>(scales.data[i], 0.11, 16.0);
++        const double upper = 0.5*std::erf((q+0.5)*inv_sqrt2/s);
++        const double lower = 0.5*std::erf((q-0.5)*inv_sqrt2/s);
++        out.data[i] = static_cast<float>(-std::log2(std::max(upper-lower, 1e-9)));
++    }
++    return out;
++}
+diff --git a/examples/mage-codec-stream/mage-dcvc-primitives.h b/examples/mage-codec-stream/mage-dcvc-primitives.h
+new file mode 100644
+index 000000000..4a6a8e24f
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-dcvc-primitives.h
+@@ -0,0 +1,52 @@
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++struct mage_dcvc_tensor_chw {
++    int channels = 0;
++    int height = 0;
++    int width = 0;
++    std::vector<float> data;
++};
++
++// Exact semantic equivalent of Microsoft's full-range BT.709 rgb2ycbcr,
++// followed by right/bottom replicate padding to `multiple`.
++mage_dcvc_tensor_chw mage_dcvc_rgb_to_ycbcr_replicate(
++    const uint8_t * rgb, int height, int width, int multiple = 64);
++
++mage_dcvc_tensor_chw mage_dcvc_pixel_unshuffle(
++    const mage_dcvc_tensor_chw & input, int factor);
++
++mage_dcvc_tensor_chw mage_dcvc_pixel_shuffle(
++    const mage_dcvc_tensor_chw & input, int factor);
++
++void mage_dcvc_wsilu_inplace(std::vector<float> & values);
++
++// Apply WSiLU to 2C channels, split into equal channel halves, and add them.
++mage_dcvc_tensor_chw mage_dcvc_wsilu_chunk_add(
++    const mage_dcvc_tensor_chw & input);
++
++// Exact channel-aware checkerboard masks used by DCVC-RT's 2-pass and 4-pass
++// spatial priors. Every element belongs to exactly one returned mask.
++std::vector<mage_dcvc_tensor_chw> mage_dcvc_spatial_masks(
++    int channels, int height, int width, int parts);
++
++struct mage_dcvc_masked_quant {
++    mage_dcvc_tensor_chw residual;
++    mage_dcvc_tensor_chw quantized;
++    mage_dcvc_tensor_chw reconstructed;
++    mage_dcvc_tensor_chw scales;
++};
++
++mage_dcvc_masked_quant mage_dcvc_process_with_mask(
++    const mage_dcvc_tensor_chw & y,
++    const mage_dcvc_tensor_chw & scales,
++    const mage_dcvc_tensor_chw & means,
++    const mage_dcvc_tensor_chw & mask);
++
++// Per-element -log2 probability mass for the same discretized zero-mean
++// Gaussian used by Microsoft's bitmap implementation.
++mage_dcvc_tensor_chw mage_dcvc_gaussian_bits(
++    const mage_dcvc_tensor_chw & quantized,
++    const mage_dcvc_tensor_chw & scales);
+diff --git a/examples/mage-codec-stream/mage-dcvc-runtime-test.cpp b/examples/mage-codec-stream/mage-dcvc-runtime-test.cpp
+new file mode 100644
+index 000000000..9008eb11b
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-dcvc-runtime-test.cpp
+@@ -0,0 +1,26 @@
++#include "mage-dcvc-runtime.h"
++
++#include <cmath>
++#include <cstdint>
++#include <fstream>
++#include <iostream>
++#include <stdexcept>
++#include <vector>
++
++template<class T> static std::vector<T> read_all(const char * path,size_t count){
++    std::ifstream f(path,std::ios::binary);std::vector<T> v(count);f.read(reinterpret_cast<char*>(v.data()),v.size()*sizeof(T));
++    if(f.gcount()!=static_cast<std::streamsize>(v.size()*sizeof(T)))throw std::runtime_error("short fixture read");
++    return v;
++}
++
++int main(int argc,char ** argv){
++    if(argc!=6&&argc!=7){std::cerr<<"usage: "<<argv[0]<<" INTRA.gguf INTER.gguf DEVICE frames.rgb.bin bitmaps.f32.bin [FRAME_COUNT]\n";return 2;}
++    try{const int frame_count=argc==7?std::stoi(argv[6]):3;if(frame_count<1)throw std::invalid_argument("FRAME_COUNT must be positive");
++        auto rgb=read_all<uint8_t>(argv[4],static_cast<size_t>(frame_count)*64*64*3);auto ref=read_all<float>(argv[5],static_cast<size_t>(frame_count)*16);
++        mage_dcvc_runtime runtime(argv[1],argv[2],argv[3]);
++        for(int frame=0;frame<frame_count;++frame){auto out=runtime.step(rgb.data()+frame*64*64*3,64,64,64*3);
++            double s=0,r=0,m=0;for(size_t i=0;i<out.bitmap.size();++i){double d=out.bitmap[i]-ref[frame*16+i];s+=d*d;r+=ref[frame*16+i]*ref[frame*16+i];m=std::max(m,std::abs(d));}
++            std::cout<<"DCVC_RUNTIME_FRAME_TEST frame="<<frame<<" rmse="<<std::sqrt(s/out.bitmap.size())<<" max_abs="<<m<<" rel_l2="<<std::sqrt(s/r)<<"\n";}
++        return 0;
++    }catch(const std::exception &e){std::cerr<<"DCVC_RUNTIME_TEST_ERROR "<<e.what()<<"\n";return 1;}
++}
+diff --git a/examples/mage-codec-stream/mage-dcvc-runtime.cpp b/examples/mage-codec-stream/mage-dcvc-runtime.cpp
+new file mode 100644
+index 000000000..dfab06545
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-dcvc-runtime.cpp
+@@ -0,0 +1,122 @@
++#include "mage-dcvc-runtime.h"
++#include "mage-dcvc-primitives.h"
++
++#define MAGE_DCVC_GRAPH_LIBRARY
++#include "mage-dcvc-graph.cpp"
++
++#include <stdexcept>
++
++// The model graph implementation is being promoted from the block-verified
++// reference runner. Keep the public integration explicit meanwhile: selecting
++// DCVC must fail closed rather than silently falling back to codec bitcost.
++struct mage_dcvc_runtime::impl {
++    std::string intra;
++    std::string inter;
++    std::string device;
++    int qp_i;
++    int qp_p;
++    int intra_period;
++    int reset_interval;
++    int frame_index = 0;
++    int height = 0;
++    int width = 0;
++    std::unique_ptr<ggml_backend, backend_del> backend;
++    weights intra_weights;
++    weights inter_weights;
++    std::vector<float> dpb;
++    bool dpb_is_feature = false;
++    int last_qp = 42;
++};
++
++mage_dcvc_runtime::mage_dcvc_runtime(const std::string & intra_gguf,
++                                     const std::string & inter_gguf,
++                                     const std::string & device,
++                                     int qp_i, int qp_p,
++                                     int intra_period, int reset_interval)
++    : pimpl(new impl{}) {
++    pimpl->intra=intra_gguf;pimpl->inter=inter_gguf;pimpl->device=device;
++    pimpl->qp_i=qp_i;pimpl->qp_p=qp_p;pimpl->intra_period=intra_period;pimpl->reset_interval=reset_interval;
++    auto * dev=ggml_backend_dev_by_name(device.c_str());
++    if(!dev)throw std::runtime_error("DCVC backend device not found: "+device);
++    pimpl->backend.reset(ggml_backend_dev_init(dev,nullptr));
++    if(!pimpl->backend)throw std::runtime_error("DCVC backend initialization failed");
++    pimpl->intra_weights=load_weights(intra_gguf.c_str(),pimpl->backend.get());
++    pimpl->inter_weights=load_weights(inter_gguf.c_str(),pimpl->backend.get());
++}
++
++mage_dcvc_runtime::~mage_dcvc_runtime() = default;
++
++void mage_dcvc_runtime::reset(int height, int width) {
++    if(height<=0||width<=0)throw std::invalid_argument("invalid DCVC sequence dimensions");
++    pimpl->height=height;pimpl->width=width;pimpl->frame_index=0;
++    pimpl->dpb.clear();pimpl->dpb_is_feature=false;pimpl->last_qp=pimpl->qp_i;
++}
++
++mage_dcvc_output mage_dcvc_runtime::step(const uint8_t * rgb, int height, int width, int stride) {
++    if(stride<width*3)throw std::invalid_argument("invalid DCVC RGB stride");
++    if(pimpl->frame_index==0||height!=pimpl->height||width!=pimpl->width)reset(height,width);
++    std::vector<uint8_t> packed;
++    if(stride!=width*3){
++        packed.resize(static_cast<size_t>(height)*width*3);
++        for(int y=0;y<height;++y)std::copy_n(rgb+static_cast<size_t>(y)*stride,width*3,packed.data()+static_cast<size_t>(y)*width*3);
++        rgb=packed.data();
++    }
++    auto yuv=mage_dcvc_rgb_to_ycbcr_replicate(rgb,height,width,64);
++    auto input=mage_dcvc_pixel_unshuffle(yuv,8);
++    const int bw=yuv.width/16,bh=yuv.height/16;
++    const bool intra=pimpl->frame_index==0||(pimpl->intra_period>0&&pimpl->frame_index%pimpl->intra_period==0);
++    if(intra){
++        std::unique_ptr<ggml_context,ctx_del> c(ggml_init({4ULL*1024*1024*1024,nullptr,true}));
++        auto * in=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,input.width,input.height,192,1);ggml_set_input(in);
++        auto masks=mage_dcvc_spatial_masks(256,bh,bw,4);ggml_tensor * mm[4];for(int i=0;i<4;++i){mm[i]=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,bw,bh,256,1);ggml_set_input(mm[i]);}
++        auto result=intra_bitmap(c.get(),fp16_barrier(c.get(),in),mm,pimpl->intra_weights,pimpl->qp_i);
++        ggml_cgraph * g=ggml_new_graph_custom(c.get(),262144,false);ggml_build_forward_expand(g,result.bitmap);ggml_build_forward_expand(g,result.x_hat);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> b(ggml_backend_alloc_ctx_tensors(c.get(),pimpl->backend.get()));
++        ggml_backend_tensor_set(in,input.data.data(),0,input.data.size()*4);for(int i=0;i<4;++i)ggml_backend_tensor_set(mm[i],masks[i].data.data(),0,masks[i].data.size()*4);
++        if(ggml_backend_graph_compute(pimpl->backend.get(),g)!=GGML_STATUS_SUCCESS)throw std::runtime_error("DCVC intra graph failed");
++        mage_dcvc_output out{bw,bh,std::vector<float>(static_cast<size_t>(bw)*bh)};ggml_backend_tensor_get(result.bitmap,out.bitmap.data(),0,out.bitmap.size()*4);
++        pimpl->dpb.resize(static_cast<size_t>(yuv.width)*yuv.height*3);ggml_backend_tensor_get(result.x_hat,pimpl->dpb.data(),0,pimpl->dpb.size()*4);pimpl->dpb_is_feature=false;pimpl->last_qp=pimpl->qp_i;++pimpl->frame_index;return out;
++    }
++    static constexpr int index_map[8]={0,1,0,2,0,2,0,2};static constexpr int shift[3]={0,8,4};
++    const int qp=pimpl->qp_p+shift[index_map[pimpl->frame_index%8]];
++    const bool reset_frame=pimpl->reset_interval>0&&pimpl->frame_index%pimpl->reset_interval==1;
++    auto masks=mage_dcvc_spatial_masks(128,bh,bw,2);
++    struct pass_output { std::vector<float> bitmap; std::vector<float> feature; };
++    auto run_inter=[&](const std::vector<float> & dpb,bool dpb_is_feature,bool keep_bitmap){
++        std::unique_ptr<ggml_context,ctx_del> c(ggml_init({4ULL*1024*1024*1024,nullptr,true}));
++        auto * in=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,input.width,input.height,192,1);ggml_set_input(in);
++        auto * state=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,yuv.width/8,yuv.height/8,dpb_is_feature?256:192,1);ggml_set_input(state);
++        auto * m0=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,bw,bh,128,1);ggml_set_input(m0);
++        auto * m1=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,bw,bh,128,1);ggml_set_input(m1);
++        auto ref=dpb_is_feature?inter_context_from_feature(c.get(),fp16_barrier(c.get(),state),pimpl->inter_weights,qp):inter_context_from_frame(c.get(),fp16_barrier(c.get(),state),pimpl->inter_weights,qp);
++        auto result=inter_bitmap(c.get(),fp16_barrier(c.get(),in),ref,m0,m1,pimpl->inter_weights,qp);
++        ggml_cgraph * g=ggml_new_graph_custom(c.get(),262144,false);
++        if(keep_bitmap)ggml_build_forward_expand(g,result.bitmap);
++        ggml_build_forward_expand(g,result.feature);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> b(ggml_backend_alloc_ctx_tensors(c.get(),pimpl->backend.get()));
++        ggml_backend_tensor_set(in,input.data.data(),0,input.data.size()*4);
++        std::vector<float> state_input=dpb;
++        if(!dpb_is_feature)state_input=mage_dcvc_pixel_unshuffle({3,yuv.height,yuv.width,dpb},8).data;
++        ggml_backend_tensor_set(state,state_input.data(),0,state_input.size()*4);
++        ggml_backend_tensor_set(m0,masks[0].data.data(),0,masks[0].data.size()*4);
++        ggml_backend_tensor_set(m1,masks[1].data.data(),0,masks[1].data.size()*4);
++        if(ggml_backend_graph_compute(pimpl->backend.get(),g)!=GGML_STATUS_SUCCESS)throw std::runtime_error("DCVC inter graph failed");
++        pass_output out;
++        if(keep_bitmap){out.bitmap.resize(static_cast<size_t>(bw)*bh);ggml_backend_tensor_get(result.bitmap,out.bitmap.data(),0,out.bitmap.size()*4);}
++        out.feature.resize(static_cast<size_t>(yuv.width/8)*yuv.height/8*256);ggml_backend_tensor_get(result.feature,out.feature.data(),0,out.feature.size()*4);
++        return out;
++    };
++    auto first=run_inter(pimpl->dpb,pimpl->dpb_is_feature,true);
++    if(reset_frame&&pimpl->dpb_is_feature){
++        std::unique_ptr<ggml_context,ctx_del> c(ggml_init({2ULL*1024*1024*1024,nullptr,true}));
++        auto * feature=ggml_new_tensor_4d(c.get(),GGML_TYPE_F32,yuv.width/8,yuv.height/8,256,1);ggml_set_input(feature);
++        auto * frame=inter_reconstruct_frame(c.get(),fp16_barrier(c.get(),feature),pimpl->inter_weights,pimpl->last_qp);
++        ggml_cgraph * g=ggml_new_graph_custom(c.get(),65536,false);ggml_build_forward_expand(g,frame);
++        std::unique_ptr<ggml_backend_buffer,buffer_del> b(ggml_backend_alloc_ctx_tensors(c.get(),pimpl->backend.get()));ggml_backend_tensor_set(feature,pimpl->dpb.data(),0,pimpl->dpb.size()*4);
++        if(ggml_backend_graph_compute(pimpl->backend.get(),g)!=GGML_STATUS_SUCCESS)throw std::runtime_error("DCVC reset reconstruction failed");
++        std::vector<float> reset_dpb(static_cast<size_t>(yuv.width)*yuv.height*3);ggml_backend_tensor_get(frame,reset_dpb.data(),0,reset_dpb.size()*4);
++        first.feature=run_inter(reset_dpb,false,false).feature;
++    }
++    mage_dcvc_output out{bw,bh,std::move(first.bitmap)};pimpl->dpb=std::move(first.feature);pimpl->dpb_is_feature=true;
++    pimpl->last_qp=qp;++pimpl->frame_index;return out;
++}
+diff --git a/examples/mage-codec-stream/mage-dcvc-runtime.h b/examples/mage-codec-stream/mage-dcvc-runtime.h
+new file mode 100644
+index 000000000..9f4508940
+--- /dev/null
++++ b/examples/mage-codec-stream/mage-dcvc-runtime.h
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++struct mage_dcvc_output {
++    int width = 0;
++    int height = 0;
++    std::vector<float> bitmap;
++};
++
++// Stateful native DCVC-RT importance-map engine. Each step executes an
++// independent ggml graph and retains only the reconstructed DPB state.
++class mage_dcvc_runtime {
++public:
++    mage_dcvc_runtime(const std::string & intra_gguf,
++                      const std::string & inter_gguf,
++                      const std::string & device,
++                      int qp_i = 42, int qp_p = 42,
++                      int intra_period = -1, int reset_interval = 64);
++    ~mage_dcvc_runtime();
++    mage_dcvc_runtime(const mage_dcvc_runtime &) = delete;
++    mage_dcvc_runtime & operator=(const mage_dcvc_runtime &) = delete;
++
++    void reset(int height, int width);
++    mage_dcvc_output step(const uint8_t * rgb, int height, int width, int stride);
++
++private:
++    struct impl;
++    std::unique_ptr<impl> pimpl;
++};
+diff --git a/examples/mage-codec-stream/test-reference.py b/examples/mage-codec-stream/test-reference.py
+new file mode 100644
+index 000000000..606a7a9fe
+--- /dev/null
++++ b/examples/mage-codec-stream/test-reference.py
+@@ -0,0 +1,21 @@
++#!/usr/bin/env python3
++"""Compare native canvas dumps with codec-selector reference artifacts."""
++import argparse
++from pathlib import Path
++import numpy as np
++
++p=argparse.ArgumentParser();p.add_argument("native",type=Path);p.add_argument("reference",type=Path);p.add_argument("--source-fps",type=float,required=True);p.add_argument("--timeline-fps",type=float,default=1000.0);a=p.parse_args()
++native=np.fromfile(a.native/"group0-positions.i32",dtype="<i4").reshape(-1,3)
++reference=np.load(a.reference/"positions.npy")
++converted=native.copy();converted[:,0]=np.rint(converted[:,0]/a.timeline_fps*a.source_fps).astype(np.int32)
++if not np.array_equal(converted,reference):
++    rows=np.flatnonzero(np.any(converted!=reference,axis=1));raise SystemExit(f"position mismatch: {len(rows)}/{len(reference)}, first={rows[:10].tolist()}")
++images=[]
++for path in sorted(a.native.glob("group0-canvas*.ppm")):
++    with path.open("rb") as f:
++        if f.readline().strip()!=b"P6":raise SystemExit("invalid PPM")
++        width,height=map(int,f.readline().split());f.readline();images.append(np.frombuffer(f.read(),np.uint8).reshape(height,width,3))
++native_images=np.stack(images);reference_images=np.load(a.reference/"canvases.npy")
++delta=np.abs(native_images.astype(np.int16)-reference_images.astype(np.int16))
++if np.percentile(delta,99)>2 or delta.max()>3:raise SystemExit(f"pixel mismatch: mae={delta.mean():.6f} p99={np.percentile(delta,99)} max={delta.max()}")
++print(f"PASS rows={len(reference)} exact=100% pixel_mae={delta.mean():.6f} p99={np.percentile(delta,99):.0f} max={delta.max()}")
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 5cb49d0ee..92df455f0 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -615,6 +615,7 @@ extern "C" {
+         GGML_UNARY_OP_FLOOR,
+         GGML_UNARY_OP_CEIL,
+         GGML_UNARY_OP_ROUND,
++        GGML_UNARY_OP_ROUND_EVEN,
+         GGML_UNARY_OP_TRUNC,
+ 
+         GGML_UNARY_OP_COUNT,
+@@ -2491,6 +2492,11 @@ extern "C" {
+         struct ggml_tensor  * a,
+         enum ggml_unary_op op);
+ 
++    // IEEE-754/PyTorch rounding: halfway cases go to the nearest even integer.
++    GGML_API struct ggml_tensor * ggml_round_even(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a);
++
+     // used in sam
+     GGML_API struct ggml_tensor * ggml_get_rel_pos(
+             struct ggml_context * ctx,
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 491316f74..e4ea4a1d6 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2286,6 +2286,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+                 case GGML_UNARY_OP_FLOOR:
+                 case GGML_UNARY_OP_CEIL:
+                 case GGML_UNARY_OP_ROUND:
++                case GGML_UNARY_OP_ROUND_EVEN:
+                 case GGML_UNARY_OP_TRUNC:
+                     {
+                         n_tasks = 1;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 42ec809ce..5d8ebcbd7 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -10057,6 +10057,10 @@ void ggml_compute_forward_unary(
+             {
+                 ggml_compute_forward_round(params, dst);
+             } break;
++        case GGML_UNARY_OP_ROUND_EVEN:
++            {
++                ggml_compute_forward_round_even(params, dst);
++            } break;
+         case GGML_UNARY_OP_TRUNC:
+             {
+                 ggml_compute_forward_trunc(params, dst);
+diff --git a/ggml/src/ggml-cpu/unary-ops.cpp b/ggml/src/ggml-cpu/unary-ops.cpp
+index 1d8344436..7b9bdedf2 100644
+--- a/ggml/src/ggml-cpu/unary-ops.cpp
++++ b/ggml/src/ggml-cpu/unary-ops.cpp
+@@ -93,6 +93,10 @@ static inline float op_round(float x) {
+     return roundf(x);
+ }
+ 
++static inline float op_round_even(float x) {
++    return nearbyintf(x);
++}
++
+ static inline float op_trunc(float x) {
+     return truncf(x);
+ }
+@@ -318,6 +322,10 @@ void ggml_compute_forward_round(const ggml_compute_params * params, ggml_tensor
+     unary_op<op_round>(params, dst);
+ }
+ 
++void ggml_compute_forward_round_even(const ggml_compute_params * params, ggml_tensor * dst) {
++    unary_op<op_round_even>(params, dst);
++}
++
+ void ggml_compute_forward_trunc(const ggml_compute_params * params, ggml_tensor * dst) {
+     unary_op<op_trunc>(params, dst);
+ }
+@@ -334,4 +342,3 @@ void ggml_compute_forward_xielu(const ggml_compute_params * params, ggml_tensor
+ 
+     unary_op_functor(params, dst, xielu_op_params);
+ }
+-
+diff --git a/ggml/src/ggml-cpu/unary-ops.h b/ggml/src/ggml-cpu/unary-ops.h
+index bcad5a3af..6bfec0787 100644
+--- a/ggml/src/ggml-cpu/unary-ops.h
++++ b/ggml/src/ggml-cpu/unary-ops.h
+@@ -27,6 +27,7 @@ void ggml_compute_forward_softplus(const struct ggml_compute_params * params, st
+ void ggml_compute_forward_floor(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_ceil(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_round(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++void ggml_compute_forward_round_even(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_trunc(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_xielu(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index c0091127b..6e3ad2949 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -999,6 +999,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_softplus[2];
+     vk_pipeline pipeline_step[2];
+     vk_pipeline pipeline_round[2];
++    vk_pipeline pipeline_round_even[2];
+     vk_pipeline pipeline_ceil[2];
+     vk_pipeline pipeline_floor[2];
+     vk_pipeline pipeline_trunc[2];
+@@ -5634,6 +5635,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     CREATE_UNARY(softplus)
+     CREATE_UNARY(step)
+     CREATE_UNARY(round)
++    CREATE_UNARY(round_even)
+     CREATE_UNARY(ceil)
+     CREATE_UNARY(floor)
+     CREATE_UNARY(trunc)
+@@ -11339,6 +11341,8 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+                 return ctx->device->pipeline_step[dst->type == GGML_TYPE_F16];
+             case GGML_UNARY_OP_ROUND:
+                 return ctx->device->pipeline_round[dst->type == GGML_TYPE_F16];
++            case GGML_UNARY_OP_ROUND_EVEN:
++                return ctx->device->pipeline_round_even[dst->type == GGML_TYPE_F16];
+             case GGML_UNARY_OP_CEIL:
+                 return ctx->device->pipeline_ceil[dst->type == GGML_TYPE_F16];
+             case GGML_UNARY_OP_FLOOR:
+@@ -15463,6 +15467,7 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+         case GGML_UNARY_OP_SOFTPLUS:
+         case GGML_UNARY_OP_STEP:
+         case GGML_UNARY_OP_ROUND:
++        case GGML_UNARY_OP_ROUND_EVEN:
+         case GGML_UNARY_OP_CEIL:
+         case GGML_UNARY_OP_FLOOR:
+         case GGML_UNARY_OP_TRUNC:
+@@ -19222,6 +19227,9 @@ static void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph *
+             case GGML_UNARY_OP_ROUND:
+                 tensor_clone = ggml_round(ggml_ctx, src_clone[0]);
+                 break;
++            case GGML_UNARY_OP_ROUND_EVEN:
++                tensor_clone = ggml_round_even(ggml_ctx, src_clone[0]);
++                break;
+             case GGML_UNARY_OP_CEIL:
+                 tensor_clone = ggml_ceil(ggml_ctx, src_clone[0]);
+                 break;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/unary.comp b/ggml/src/ggml-vulkan/vulkan-shaders/unary.comp
+index 5ee5275d2..c88038dca 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/unary.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/unary.comp
+@@ -146,8 +146,11 @@ float op_ceil(float x) {
+ }
+ 
+ float op_round(float x) {
+-    // Round halfway cases away from zero as roundf does.
+-    return x >= 0.0f ? floor(x + 0.5f) : ceil(x - 0.5f);
++    return round(x);
++}
++
++float op_round_even(float x) {
++    return roundEven(x);
+ }
+ 
+ float op_trunc(float x) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index c93d6eece..f46e499d9 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -963,6 +963,8 @@ void process_shaders() {
+     string_to_spv("step_f32",       "unary.comp",       {{"A_TYPE", "float"},       {"D_TYPE", "float"},     {"OP", "op_step"}});
+     string_to_spv("round_f16",      "unary.comp",       {{"A_TYPE", "float16_t"},   {"D_TYPE", "float16_t"}, {"OP", "op_round"}});
+     string_to_spv("round_f32",      "unary.comp",       {{"A_TYPE", "float"},       {"D_TYPE", "float"},     {"OP", "op_round"}});
++    string_to_spv("round_even_f16", "unary.comp",       {{"A_TYPE", "float16_t"},   {"D_TYPE", "float16_t"}, {"OP", "op_round_even"}});
++    string_to_spv("round_even_f32", "unary.comp",       {{"A_TYPE", "float"},       {"D_TYPE", "float"},     {"OP", "op_round_even"}});
+     string_to_spv("ceil_f16",       "unary.comp",       {{"A_TYPE", "float16_t"},   {"D_TYPE", "float16_t"}, {"OP", "op_ceil"}});
+     string_to_spv("ceil_f32",       "unary.comp",       {{"A_TYPE", "float"},       {"D_TYPE", "float"},     {"OP", "op_ceil"}});
+     string_to_spv("floor_f16",      "unary.comp",       {{"A_TYPE", "float16_t"},   {"D_TYPE", "float16_t"}, {"OP", "op_floor"}});
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index da7f3a5f2..f8f8c5706 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1241,10 +1241,11 @@ static const char * GGML_UNARY_OP_NAME[GGML_UNARY_OP_COUNT] = {
+     "FLOOR",
+     "CEIL",
+     "ROUND",
++    "ROUND_EVEN",
+     "TRUNC",
+ };
+ 
+-static_assert(GGML_UNARY_OP_COUNT == 22, "GGML_UNARY_OP_COUNT != 22");
++static_assert(GGML_UNARY_OP_COUNT == 23, "GGML_UNARY_OP_COUNT != 23");
+ 
+ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
+     "REGLU",
+@@ -2971,6 +2972,12 @@ struct ggml_tensor * ggml_round_inplace(
+     return ggml_unary_inplace(ctx, a, GGML_UNARY_OP_ROUND);
+ }
+ 
++struct ggml_tensor * ggml_round_even(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a) {
++    return ggml_unary(ctx, a, GGML_UNARY_OP_ROUND_EVEN);
++}
++
+ //ggml_trunc
+ 
+ struct ggml_tensor * ggml_trunc(
+diff --git a/tools/mtmd/mtmd-helper.cpp b/tools/mtmd/mtmd-helper.cpp
+index 6b706041f..1bd8adb7e 100644
+--- a/tools/mtmd/mtmd-helper.cpp
++++ b/tools/mtmd/mtmd-helper.cpp
+@@ -400,7 +400,7 @@ static mtmd_bitmap * mage_codec_bundle_from_buf(const unsigned char * buf, size_
+             n_positions == 0 || n_positions > 16 * 1024 * 1024) {
+         throw std::runtime_error("invalid Mage codec bundle header");
+     }
+-    if (n_canvases % 4 != 0 || n_positions % n_canvases != 0 || n_positions % 4 != 0) {
++    if (n_positions % n_canvases != 0 || n_positions % 4 != 0) {
+         throw std::runtime_error("Mage codec canvas/position counts are not aligned");
+     }
+     if ((uint64_t)n_positions * 3 * 4 > len - off) {
+diff --git a/tools/mtmd/mtmd.cpp b/tools/mtmd/mtmd.cpp
+index 2d9ead8c4..a2a97ad5f 100644
+--- a/tools/mtmd/mtmd.cpp
++++ b/tools/mtmd/mtmd.cpp
+@@ -1365,18 +1365,14 @@ struct mtmd_tokenizer {
+ 
+         const size_t patches_per_canvas = n_raw_positions / n_canvases;
+         constexpr size_t canvases_per_window = 4;
+-        if (n_canvases % canvases_per_window != 0) {
+-            LOG_ERR("%s: canvas count must be divisible by four\n", __func__);
+-            return 2;
+-        }
+-
+         struct codec_window {
+             clip_image_f32_batch batch;
+             uint32_t n_tokens = 0;
+             bool owner_emitted = false;
+             std::string id;
+         };
+-        std::vector<codec_window> windows(n_canvases / canvases_per_window);
++        std::vector<codec_window> windows(
++            (n_canvases + canvases_per_window - 1) / canvases_per_window);
+ 
+         for (size_t i = 0; i < n_canvases; ++i) {
+             const auto & bmp = *bundle.mage_codec_canvases[i];
+@@ -1400,14 +1396,18 @@ struct mtmd_tokenizer {
+             windows[i / canvases_per_window].batch.entries.push_back(std::move(preproc.entries[0]));
+         }
+ 
+-        const size_t raw_per_window = patches_per_canvas * canvases_per_window;
+-        const size_t tokens_per_window = raw_per_window / 4;
++        const size_t tokens_per_canvas = patches_per_canvas / 4;
++        const size_t tokens_per_full_window = tokens_per_canvas * canvases_per_window;
+         for (size_t w = 0; w < windows.size(); ++w) {
+             auto & window = windows[w];
+-            window.n_tokens = (uint32_t) tokens_per_window;
++            const size_t canvas_begin = w * canvases_per_window;
++            const size_t canvas_end = std::min(n_canvases, canvas_begin + canvases_per_window);
++            const size_t raw_begin = canvas_begin * patches_per_canvas;
++            const size_t raw_end = canvas_end * patches_per_canvas;
++            window.n_tokens = (uint32_t)((raw_end - raw_begin) / 4);
+             window.id = bundle.id + ":codec:" + std::to_string(w);
+-            const auto begin = src_pos.begin() + (ptrdiff_t)(w * raw_per_window * 3);
+-            const auto end = begin + (ptrdiff_t)(raw_per_window * 3);
++            const auto begin = src_pos.begin() + (ptrdiff_t)(raw_begin * 3);
++            const auto end = src_pos.begin() + (ptrdiff_t)(raw_end * 3);
+             window.batch.patch_positions.assign(begin, end);
+         }
+ 
+@@ -1439,10 +1439,11 @@ struct mtmd_tokenizer {
+ 
+             size_t cursor = token;
+             while (cursor < run_end) {
+-                const size_t w = cursor / tokens_per_window;
+-                const size_t within = cursor % tokens_per_window;
+-                const size_t take = std::min(run_end - cursor, tokens_per_window - within);
++                const size_t w = cursor / tokens_per_full_window;
++                const size_t within = cursor % tokens_per_full_window;
+                 auto & window = windows[w];
++                const size_t take = std::min(run_end - cursor,
++                    static_cast<size_t>(window.n_tokens) - within);
+ 
+                 auto image_tokens = std::make_unique<mtmd_image_tokens>();
+                 image_tokens->nx = (uint32_t) take;
+@@ -2321,7 +2322,7 @@ mtmd_bitmap * mtmd_bitmap_init_mage_codec(
+         size_t n_patch_positions,
+         const int32_t * patch_positions,
+         float fps) {
+-    if (n_canvases == 0 || canvases == nullptr || n_canvases % 4 != 0 ||
++    if (n_canvases == 0 || canvases == nullptr ||
+             n_patch_positions == 0 || n_patch_positions % n_canvases != 0 ||
+             n_patch_positions % 4 != 0 || patch_positions == nullptr ||
+             !std::isfinite(fps) || fps <= 0.0f || n_patch_positions > SIZE_MAX / 3) {
+-- 
+2.43.0
+

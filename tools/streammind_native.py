@@ -31,6 +31,11 @@ def arguments() -> argparse.Namespace:
     p.add_argument("--classifier", required=True, type=Path)
     p.add_argument("--packer", type=Path, default=Path(__file__).with_name("pack_mage_codec.py"))
     p.add_argument("--codec-prep", default="codec-video-prep")
+    p.add_argument("--incremental-producer", type=Path,
+                   help="use continuous readiness producer instead of transport MP4 segments")
+    p.add_argument("--sample-fps", type=float, default=8.0)
+    p.add_argument("--min-group-frames", type=int, default=8)
+    p.add_argument("--readiness-threshold", type=float, default=25000.0)
     p.add_argument("--segment-seconds", type=float, default=4.0)
     p.add_argument("--max-pixels", type=int, default=1024 * 1024)
     p.add_argument("--sampled-frames", type=int, default=32)
@@ -120,7 +125,7 @@ def emit_runner_line(line: str, stream_started: float,
         payload.update({key: metadata[key] for key in (
             "preprocess_seconds", "source_duration_seconds", "source_end_seconds",
             "submitted_elapsed_seconds", "pending_segments", "source_width", "source_height",
-            "source_fps") if key in metadata})
+            "source_fps", "readiness_stop_reason", "sampled_frames") if key in metadata})
         payload["stream_elapsed_seconds"] = elapsed
         source_end = float(metadata.get("source_end_seconds", 0))
         payload["live_delay_seconds"] = max(0.0, elapsed - source_end)
@@ -157,8 +162,106 @@ def prepare(segment: Path, output: Path, asset: Path, args: argparse.Namespace) 
     run_checked([sys.executable, str(args.packer), str(asset), str(output)], 120)
 
 
+def incremental_main(args: argparse.Namespace) -> int:
+    """Connect a continuous readiness producer to the persistent native runner."""
+    work = Path(tempfile.mkdtemp(prefix="mage-streammind-live-"))
+    env = os.environ.copy()
+    env["GGML_VK_VISIBLE_DEVICES"] = args.vulkan_device
+    env["STREAMMIND_PROMPT"] = args.prompt
+    env["STREAMMIND_THRESHOLD"] = str(args.threshold)
+    env["STREAMMIND_MAX_TOKENS"] = str(args.max_tokens)
+    env["STREAMMIND_INTERVAL_SEGMENTS"] = str(args.interval_segments)
+    runner = subprocess.Popen(
+        [str(args.runner), str(args.backbone), str(args.mmproj), str(args.epfe),
+         str(args.classifier), "-"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
+        text=True, bufsize=1, env=env,
+    )
+    assert runner.stdin and runner.stdout
+    output_lines: queue.Queue[str | None] = queue.Queue()
+    def read_runner() -> None:
+        for line in runner.stdout:
+            output_lines.put(line)
+        output_lines.put(None)
+    threading.Thread(target=read_runner, daemon=True).start()
+    deadline = time.monotonic() + args.startup_timeout
+    while time.monotonic() < deadline:
+        try:
+            line = output_lines.get(timeout=0.2)
+        except queue.Empty:
+            if runner.poll() is not None:
+                raise RuntimeError(f"native runner exited with {runner.returncode}")
+            continue
+        if line is None:
+            raise RuntimeError("native runner closed before readiness")
+        payload = emit_runner_line(line, time.monotonic())
+        if payload and payload.get("event") == "ready":
+            break
+    else:
+        raise RuntimeError("native runner did not become ready")
+
+    producer_command = [
+        sys.executable, str(args.incremental_producer), args.source,
+        "--output-dir", str(work), "--sample-fps", str(args.sample_fps),
+        "--max-pixels", str(args.max_pixels),
+        "--min-group-frames", str(args.min_group_frames),
+        "--max-group-frames", str(max(args.min_group_frames, args.sampled_frames)),
+        "--readiness-threshold", str(args.readiness_threshold),
+        "--rtsp-transport", args.rtsp_transport,
+    ]
+    if args.realtime:
+        producer_command.append("--realtime")
+    producer = subprocess.Popen(producer_command, stdout=subprocess.PIPE,
+                                stderr=sys.stderr, text=True, bufsize=1)
+    assert producer.stdout
+    stream_started = time.monotonic()
+    submitted: dict[int, dict] = {}
+    try:
+        for producer_line in producer.stdout:
+            event = json.loads(producer_line)
+            if event.get("event") != "readiness_group":
+                continue
+            segment = int(event["group"])
+            source_start = float(event["start_seconds"])
+            source_end = float(event["end_seconds"])
+            submitted[segment] = {
+                "source_duration_seconds": source_end - source_start,
+                "source_end_seconds": source_end,
+                "submitted_elapsed_seconds": time.monotonic() - stream_started,
+                "segment_started_elapsed": time.monotonic() - stream_started,
+                "pending_segments": 0,
+                "readiness_stop_reason": event.get("stop_reason"),
+                "sampled_frames": int(event.get("frames", 0)),
+            }
+            runner.stdin.write(str(event["path"]) + "\n")
+            runner.stdin.flush()
+            print(json.dumps({"event": "group_submitted", "segment": segment,
+                              **submitted[segment]}, separators=(",", ":")), flush=True)
+            # Preserve ordering and bounded memory: one adaptive group in flight.
+            while segment in submitted:
+                line = output_lines.get(timeout=max(1.0, args.startup_timeout))
+                if line is None:
+                    raise RuntimeError("native runner closed during stream")
+                emit_runner_line(line, stream_started, submitted)
+            Path(event["path"]).unlink(missing_ok=True)
+        producer_code = producer.wait()
+        runner.stdin.close()
+        runner_code = runner.wait()
+        if producer_code or runner_code:
+            raise RuntimeError(f"live pipeline exited producer={producer_code} runner={runner_code}")
+        return 0
+    finally:
+        for process in (producer, runner):
+            if process.poll() is None:
+                process.terminate()
+        if not args.keep_workdir:
+            shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> int:
     args = arguments()
+    if args.incremental_producer:
+        return incremental_main(args)
     if args.segment_seconds <= 0:
         raise ValueError("--segment-seconds must be positive")
     if args.max_pending_segments < 1:
