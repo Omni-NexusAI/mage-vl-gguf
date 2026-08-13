@@ -206,6 +206,11 @@ preserves StreamMind's recurrent EPFE state across groups. Mage-ViT encodes a gr
 the same embeddings feed the gate and any triggered Qwen response. Results with
 timestamps appear immediately below the player.
 
+![Mage-VL Studio analyzing a live stream with timestamped responses](docs/mage-vl-live-stream.png)
+
+*Demonstration using a randomly selected public YouTube live stream; the source
+was chosen only to exercise the live-analysis path and is not an endorsement.*
+
 The continuous path creates no transport MP4 or MAGECV1 handoff files. Stop the live session before changing
 model settings. Source and processing latency depend on network and frame content.
 The UI reports live delay, p95 real-time factor (RTF), pending/dropped windows
