@@ -143,120 +143,88 @@ def _resolve_live_source(source: str) -> str:
     raise ValueError("live source must be an RTSP, RTMP, HTTP(S), HLS or supported page URL")
 
 
-def _live_signature(decision: dict) -> tuple:
-    return (decision.get("people"), decision.get("scene", "").casefold().strip(),
-            decision.get("actions", "").casefold().strip(),
-            decision.get("visible_text", "").casefold().strip())
+def _stop_upload_runtime() -> None:
+    global _llama_process
+    with _runtime_switch_lock:
+        if _llama_process is None or _llama_process.poll() is not None:
+            return
+        process = _llama_process
+        _llama_process = None
+        process.terminate()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
 
 
-def _live_should_trigger(mode: str, changed: bool, significant: bool, due: bool) -> bool:
-    return (mode == "interval" and due) or (mode == "every_change" and changed) \
-        or (mode == "significant" and changed and significant) \
-        or (mode == "hybrid" and (due or (changed and significant)))
+def _native_live_process(session: dict) -> tuple[list[str], dict[str, str]]:
+    required = (MAGE_CODEC_STREAM, STREAMMIND_EPFE, STREAMMIND_CLASSIFIER,
+                DCVC_INTRA, DCVC_INTER)
+    missing = next((path for path in required if not Path(path).is_file()), None)
+    if missing:
+        raise RuntimeError(f"native live dependency is missing: {missing}")
+
+    mode = session["mode"]
+    threshold = session["sensitivity"] if mode in {"significant", "hybrid"} else 0.5
+    if mode == "every_change":
+        threshold = 0.0
+    elif mode == "interval":
+        threshold = 1.1
+
+    command = [MAGE_CODEC_STREAM, _resolve_live_source(session["source"]),
+               os.getenv("MAGE_MODEL", "/models/mage-vl-backbone-Q8_0.gguf"),
+               os.getenv("MAGE_MMPROJ", "/models/mage-vit-mmproj-Q8_0.gguf"),
+               STREAMMIND_EPFE, STREAMMIND_CLASSIFIER]
+    window = session["window_seconds"]
+    sample_fps = session["sample_fps"]
+    env = os.environ.copy()
+    env.update({
+        "GGML_VK_VISIBLE_DEVICES": os.getenv("MAGE_LIVE_VULKAN_DEVICE", "0"),
+        "MAGE_DCVC_INTRA_GGUF": DCVC_INTRA,
+        "MAGE_DCVC_INTER_GGUF": DCVC_INTER,
+        "MAGE_DCVC_MAX_HEIGHT": os.getenv("MAGE_DCVC_LIVE_MAX_HEIGHT", "480"),
+        "MAGE_SAMPLE_FPS": str(sample_fps),
+        "MAGE_GROUP_FRAMES": str(max(1, round(window * sample_fps))),
+        "MAGE_QUEUE_GROUPS": str(session["max_pending_segments"]),
+        "MAGE_QUEUE_POLICY": "latest" if session["drop_stale"] else "fifo",
+        "MAGE_PROMPT": session["prompt"],
+        "MAGE_GATE_THRESHOLD": str(threshold),
+        "MAGE_MIN_GAP_GROUPS": str(max(0, round(session["min_gap_seconds"] / window))),
+        "MAGE_INTERVAL_GROUPS": str(max(1, round(session["interval_seconds"] / window)))
+            if mode in {"interval", "hybrid"} else "0",
+        "MAGE_MAX_TOKENS": str(session["max_tokens"]),
+    })
+    return command, env
 
 
-def _run_live_session_legacy(session_id: str) -> None:
-    with _live_sessions_lock:
-        session = _live_sessions[session_id]
-    workspace = Path(tempfile.mkdtemp(prefix=f"mage-live-session-{session_id[:8]}-"))
-    session["workspace"] = str(workspace)
-    pattern = workspace / "%09d.mp4"
-    process = None
-    try:
-        source = _resolve_live_source(session["source"])
-        command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning"]
-        if source.startswith("rtsp://"):
-            command += ["-rtsp_transport", session["rtsp_transport"]]
-        command += ["-i", source, "-map", "0:v:0", "-an", "-c:v", "libx264",
-                    "-preset", "veryfast", "-tune", "zerolatency", "-pix_fmt", "yuv420p",
-                    "-force_key_frames", f"expr:gte(t,n_forced*{session['window_seconds']})",
-                    "-f", "segment", "-segment_time", str(session["window_seconds"]),
-                    "-reset_timestamps", "1", str(pattern)]
-        process = subprocess.Popen(command)
-        session["status"] = "running"
-        consumed: set[Path] = set()
-        segment_index = 0
-        last_emit = 0.0
-        last_signature = None
-        while not session["stop"].is_set():
-            files = sorted(workspace.glob("*.mp4"))
-            eligible = files if process.poll() is not None else files[:-1]
-            for path in eligible:
-                if path in consumed:
-                    continue
-                started = time.monotonic()
-                try:
-                    info = _probe(path)
-                    _validate_probe(info)
-                    bundle, prep_s, transcoded, normalize_s, canvases = _prepare_ephemeral_bundle(
-                        path, info["codec"], session["quality"], workspace / f"work-{segment_index}")
-                    gate_prompt = (
-                        "Analyze this consecutive live-video window. Return the schema only. Describe "
-                        "observable people, scene, actions and visible text. Set important_change=true "
-                        "only for a meaningful new action or event, not camera noise or static content. "
-                        "Set alarm=true only for an immediate safety threat. Judge importance relative "
-                        f"to this user instruction: {session['prompt']}"
-                    )
-                    with _inference_slots_sync:
-                        gate_response = _infer(bundle, gate_prompt, 256, "input_video",
-                                               "application/octet-stream", LIVE_DECISION_SCHEMA)
-                    if gate_response["choices"][0].get("finish_reason") == "length":
-                        raise RuntimeError("live gate JSON exceeded its internal token budget")
-                    gate = json.loads(gate_response["choices"][0]["message"]["content"])
-                    signature = _live_signature(gate)
-                    changed = last_signature is None or signature != last_signature
-                    significant = bool(gate.get("alarm")) or (
-                        bool(gate.get("important_change"))
-                        and float(gate.get("confidence", 0)) >= session["sensitivity"])
-                    now = time.monotonic()
-                    due = now - last_emit >= session["interval_seconds"]
-                    mode = session["mode"]
-                    trigger = _live_should_trigger(mode, changed, significant, due)
-                    answer = None
-                    if trigger and now - last_emit >= session["min_gap_seconds"]:
-                        with _inference_slots_sync:
-                            described = _infer(bundle, session["prompt"], session["max_tokens"])
-                        answer = described["choices"][0]["message"].get("content", "")
-                        last_emit = time.monotonic()
-                    result = {"segment": segment_index, "timestamp": time.time(),
-                              "window_seconds": info["duration"], "changed": changed,
-                              "significant": significant, "triggered": answer is not None,
-                              "gate": gate, "answer": answer,
-                              "preprocess_seconds": prep_s,
-                              "request_seconds": time.monotonic() - started,
-                              "canvas_count": canvases, "transcoded": transcoded}
-                    session["results"].append(result)
-                    session["results"][:] = session["results"][-session["history_limit"]:]
-                    session["processed_segments"] += 1
-                    last_signature = signature
-                except Exception as exc:
-                    session["errors"].append({"timestamp": time.time(), "message": str(exc)[-1000:]})
-                    session["errors"][:] = session["errors"][-20:]
-                finally:
-                    consumed.add(path)
-                    path.unlink(missing_ok=True)
-                    shutil.rmtree(workspace / f"work-{segment_index}", ignore_errors=True)
-                    segment_index += 1
-            if process.poll() is not None:
-                if process.returncode:
-                    raise RuntimeError(f"FFmpeg source exited with status {process.returncode}")
-                remaining = [path for path in workspace.glob("*.mp4") if path not in consumed]
-                if not remaining:
-                    break
-            time.sleep(0.1)
-        session["status"] = "stopped"
-    except Exception as exc:
-        session["status"] = "error"
-        session["errors"].append({"timestamp": time.time(), "message": str(exc)[-1000:]})
-    finally:
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-        shutil.rmtree(workspace, ignore_errors=True)
-        session["finished_at"] = time.time()
+def _native_live_result(session: dict, record: dict, meta: dict,
+                        decisions: list[dict], live_started: float) -> dict:
+    peak = float(record.get("peak_probability", 0))
+    generation_seconds = float(record.get("generation_ms", 0)) / 1000
+    source_start = float(record.get("source_start_seconds", meta.get("source_start_seconds", 0)))
+    source_end = float(record.get("source_end_seconds", meta.get("source_end_seconds", 0)))
+    encode_count = int(record.get("vision_encode_count", meta.get("vision_encode_count", 0)))
+    elapsed = time.monotonic() - live_started
+    return {
+        "segment": int(record["segment"]), "timestamp": time.time(),
+        "window_seconds": session["window_seconds"], "changed": peak >= 0.5,
+        "significant": peak >= session["sensitivity"],
+        "triggered": record["event"] == "response",
+        "gate": {"peak_probability": peak, "timestamps": len(decisions)},
+        "answer": record.get("answer"), "request_seconds": generation_seconds,
+        "preprocess_seconds": float(record.get("preprocess_seconds", 0)),
+        "source_duration_seconds": source_end - source_start,
+        "source_end_seconds": source_end,
+        "readiness_stop_reason": record.get("readiness_stop_reason"),
+        "sampled_frames": int(record.get("sampled_frames", meta.get("frames", 0))),
+        "source_width": int(record.get("source_width", meta.get("source_width", 0))),
+        "source_height": int(record.get("source_height", meta.get("source_height", 0))),
+        "source_fps": float(record.get("source_fps", meta.get("source_fps", 0))),
+        "stream_elapsed_seconds": elapsed, "live_delay_seconds": max(0.0, elapsed-source_end),
+        "segment_rtf": generation_seconds / max(0.001, session["window_seconds"]),
+        "pending_segments": int(record.get("pending_segments", 0)),
+        "vision_encode_count": encode_count, "shared_vision_embeddings": encode_count == 1,
+    }
 
 
 def _run_live_session(session_id: str) -> None:
@@ -266,48 +234,8 @@ def _run_live_session(session_id: str) -> None:
     global _llama_process
     process = None
     try:
-        with _runtime_switch_lock:
-            if _llama_process is not None and _llama_process.poll() is None:
-                old = _llama_process
-                _llama_process = None
-                old.terminate()
-                try:
-                    old.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    old.kill()
-        for required in (MAGE_CODEC_STREAM, STREAMMIND_EPFE, STREAMMIND_CLASSIFIER,
-                         DCVC_INTRA, DCVC_INTER):
-            if not Path(required).exists():
-                raise RuntimeError(f"native live dependency is missing: {required}")
-        mode = session["mode"]
-        threshold = session["sensitivity"] if mode in {"significant", "hybrid"} else 0.5
-        if mode == "every_change":
-            threshold = 0.0
-        # A value >1 disables change-triggered generation for interval-only.
-        if mode == "interval":
-            threshold = 1.1
-        settings = _quality_settings(session["quality"])
-        command = [MAGE_CODEC_STREAM, _resolve_live_source(session["source"]),
-                   os.getenv("MAGE_MODEL", "/models/mage-vl-backbone-Q8_0.gguf"),
-                   os.getenv("MAGE_MMPROJ", "/models/mage-vit-mmproj-Q8_0.gguf"),
-                   STREAMMIND_EPFE, STREAMMIND_CLASSIFIER]
-        env = os.environ.copy()
-        env["GGML_VK_VISIBLE_DEVICES"] = os.getenv("MAGE_LIVE_VULKAN_DEVICE", "0")
-        env["MAGE_DCVC_INTRA_GGUF"] = DCVC_INTRA
-        env["MAGE_DCVC_INTER_GGUF"] = DCVC_INTER
-        env["MAGE_DCVC_MAX_HEIGHT"] = os.getenv("MAGE_DCVC_LIVE_MAX_HEIGHT", "480")
-        env["MAGE_SAMPLE_FPS"] = str(session.get("sample_fps", 8))
-        env["MAGE_GROUP_FRAMES"] = str(max(1, round(session["window_seconds"] * session.get("sample_fps", 8))))
-        env["MAGE_QUEUE_GROUPS"] = str(session["max_pending_segments"])
-        env["MAGE_QUEUE_POLICY"] = "latest" if session["drop_stale"] else "fifo"
-        env["MAGE_PROMPT"] = session["prompt"]
-        env["MAGE_GATE_THRESHOLD"] = str(threshold)
-        env["MAGE_MIN_GAP_GROUPS"] = str(max(0, round(session["min_gap_seconds"] / session["window_seconds"])))
-        if mode in {"interval", "hybrid"}:
-            env["MAGE_INTERVAL_GROUPS"] = str(max(1, round(session["interval_seconds"] / session["window_seconds"])))
-        else:
-            env["MAGE_INTERVAL_GROUPS"] = "0"
-        env["MAGE_MAX_TOKENS"] = str(session["max_tokens"])
+        _stop_upload_runtime()
+        command, env = _native_live_process(session)
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, bufsize=1, env=env, start_new_session=True)
         session["process"] = process
@@ -352,32 +280,9 @@ def _run_live_session(session_id: str) -> None:
                 continue
             if record.get("event") not in {"response", "suppressed"}:
                 continue
-            triggered = record["event"] == "response"
-            peak = float(record.get("peak_probability", 0))
             meta = group_meta.pop(segment, {})
-            source_end = float(record.get("source_end_seconds", meta.get("source_end_seconds", 0)))
-            elapsed = time.monotonic() - live_started
-            result = {"segment": segment, "timestamp": time.time(),
-                      "window_seconds": session["window_seconds"],
-                      "changed": peak >= 0.5, "significant": peak >= session["sensitivity"],
-                      "triggered": triggered, "gate": {"peak_probability": peak,
-                      "timestamps": len(decisions.get(segment, []))},
-                      "answer": record.get("answer"),
-                      "request_seconds": float(record.get("generation_ms", 0)) / 1000,
-                      "preprocess_seconds": float(record.get("preprocess_seconds", 0)),
-                      "source_duration_seconds": float(record.get("source_end_seconds", meta.get("source_end_seconds", 0))) - float(record.get("source_start_seconds", meta.get("source_start_seconds", 0))),
-                      "source_end_seconds": source_end,
-                      "readiness_stop_reason": record.get("readiness_stop_reason"),
-                      "sampled_frames": int(record.get("sampled_frames", meta.get("frames", 0))),
-                      "source_width": int(record.get("source_width", meta.get("source_width", 0))),
-                      "source_height": int(record.get("source_height", meta.get("source_height", 0))),
-                      "source_fps": float(record.get("source_fps", meta.get("source_fps", 0))),
-                      "stream_elapsed_seconds": elapsed,
-                      "live_delay_seconds": max(0.0, elapsed - source_end),
-                      "segment_rtf": (float(record.get("generation_ms", 0)) / 1000) / max(0.001, session["window_seconds"]),
-                      "pending_segments": int(record.get("pending_segments", 0)),
-                      "vision_encode_count": int(record.get("vision_encode_count", meta.get("vision_encode_count", 0))),
-                      "shared_vision_embeddings": int(record.get("vision_encode_count", meta.get("vision_encode_count", 0))) == 1}
+            result = _native_live_result(session, record, meta,
+                                         decisions.get(segment, []), live_started)
             session["results"].append(result)
             session["results"][:] = session["results"][-session["history_limit"]:]
             session["processed_segments"] += 1

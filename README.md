@@ -213,6 +213,16 @@ and whether the stream is keeping pace. **Drop stale windows** is enabled by
 default so an overloaded installation stays current instead of analyzing an
 ever-growing history.
 
+Live FPS is currently explicit, not automatically benchmarked or adapted to
+the user's GPU. The **Analyzed FPS** field defaults to `8`; the hardware profile
+sets a conservative starting point, but it does not change FPS while a session
+is running. If the pipeline falls behind, the bounded queue drops stale windows
+when **Drop stale windows** is enabled instead of accumulating unlimited delay.
+Use the reported RTF and queue telemetry to tune it: keep p95 RTF below `0.8`,
+reduce analyzed FPS (`12 -> 8 -> 6 -> 4 -> 2`) first, and then lower
+`MAGE_DCVC_LIVE_MAX_HEIGHT` (`720 -> 480 -> 360`) if necessary. Increase either
+setting only after the stream remains stable for several minutes.
+
 Measured R9700 capacity results are in
 [docs/live-performance-r9700.md](docs/live-performance-r9700.md). On this GPU,
 the safe default accepts a 1080p/4K source but downsizes it to 480p and samples

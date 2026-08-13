@@ -4,6 +4,7 @@ models/
 .env.*
 cache/
 .venv/
+.test-venv/
 .hf-venv/
 build/
 __pycache__/

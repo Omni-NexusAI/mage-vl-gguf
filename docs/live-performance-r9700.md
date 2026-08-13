@@ -38,6 +38,11 @@ the shader cache across container restarts.
 - **Drop stale windows** stays current if generation overloads the pipeline.
 - The gate runs before Qwen, so suppressed windows skip text prefill/decode.
 
+There is no automatic per-GPU FPS calibration in this release. Profiles provide
+defaults, telemetry reports overload, and the user changes **Analyzed FPS** or
+`MAGE_DCVC_LIVE_MAX_HEIGHT`. With stale-window dropping enabled, overload stays
+bounded but does not itself lower FPS.
+
 For this R9700 start with 480p/8 fps. Use 720p only around 4-6 analyzed fps.
 Native 1080p DCVC is not real-time in this implementation; a 1080p or 4K
 source still works because it is downscaled before DCVC.
