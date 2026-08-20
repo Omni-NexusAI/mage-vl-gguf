@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
 import signal
 import shutil
 import subprocess
@@ -23,8 +24,8 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from PIL import Image
 
 
@@ -45,6 +46,8 @@ MAX_NEW_TOKENS = int(os.getenv("MAGE_MAX_NEW_TOKENS", "256"))
 MAX_PROMPT_CHARS = int(os.getenv("MAGE_MAX_PROMPT_CHARS", "32768"))
 PREPROCESS_CONCURRENCY = int(os.getenv("MAGE_PREPROCESS_CONCURRENCY", "1"))
 CACHE_MAX_BYTES = int(os.getenv("MAGE_CACHE_MAX_GB", "50")) * 1024 * 1024 * 1024
+CAMERA_INGEST_QUEUE_CHUNKS = int(os.getenv("MAGE_CAMERA_INGEST_QUEUE_CHUNKS", "128"))
+CAMERA_MAX_CHUNK_BYTES = int(os.getenv("MAGE_CAMERA_MAX_CHUNK_MB", "8")) * 1024 * 1024
 LLAMA_SERVER = os.getenv("MAGE_LLAMA_SERVER", "llama-server")
 PACKER = os.getenv("MAGE_PACKER", "/opt/mage/pack_mage_codec.py")
 STREAMMIND_ADAPTER = os.getenv("MAGE_STREAMMIND_ADAPTER", "/opt/mage/streammind_native.py")
@@ -90,13 +93,65 @@ _runtime_switch_lock = threading.Lock()
 _vram_baseline = 0
 _live_sessions_lock = threading.Lock()
 _live_sessions: dict[str, dict] = {}
+_live_prompt_dir = CACHE_DIR / "live-prompts"
+
+
+def _write_live_prompt(session: dict) -> Path:
+    """Atomically publish the next native-stream prompt without media persistence."""
+    _live_prompt_dir.mkdir(parents=True, exist_ok=True)
+    path = Path(session.get("prompt_path") or (_live_prompt_dir / f"{session['id']}.txt"))
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent, text=True
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
+            temporary.write(session["prompt"])
+        os.replace(temporary_name, path)
+    finally:
+        Path(temporary_name).unlink(missing_ok=True)
+    session["prompt_path"] = str(path)
+    return path
 
 
 def _live_public(session: dict) -> dict:
     public = {key: value for key, value in session.items()
-              if key not in {"stop", "thread", "process", "workspace", "last_signature"}}
+              if key not in {"stop", "thread", "process", "workspace", "last_signature",
+                              "ingest_url", "camera_ingest_token", "camera_queue", "prompt_path",
+                              "startup"}}
     public["results"] = list(public["results"])
     public["errors"] = list(public["errors"])
+    startup = session.get("startup", {})
+    started = startup.get("started")
+
+    def since_started(name: str) -> float | None:
+        marker = startup.get(name)
+        if started is None or marker is None:
+            return None
+        return round(max(0.0, float(marker) - float(started)), 3)
+
+    def duration(start_name: str, end_name: str) -> float | None:
+        start = startup.get(start_name)
+        end = startup.get(end_name)
+        if start is None or end is None:
+            return None
+        return round(max(0.0, float(end) - float(start)), 3)
+
+    public["startup"] = {
+        "phase": startup.get("phase", "creating"),
+        "elapsed_seconds": round(max(0.0, time.monotonic() - float(started)), 3)
+            if started is not None else None,
+        "runtime_switch_seconds": duration("runtime_switch_started", "runtime_switch_finished"),
+        "native_spawn_seconds": since_started("native_spawned"),
+        "camera_connected_seconds": since_started("camera_connected"),
+        "first_camera_chunk_seconds": since_started("first_camera_chunk"),
+        "ingest_ready_seconds": since_started("ingest_ready"),
+        "first_ingest_dequeued_seconds": since_started("first_ingest_dequeued"),
+        "first_canvas_group_seconds": since_started("first_canvas_group"),
+        "first_completed_window_seconds": since_started("first_completed_window"),
+        "first_response_seconds": since_started("first_response"),
+        "ingest_queue_peak": int(startup.get("ingest_queue_peak", 0)),
+        "ingest_backpressure_seconds": since_started("ingest_backpressure"),
+    }
     samples = [item for item in public["results"] if "live_delay_seconds" in item]
     delays = sorted(float(item["live_delay_seconds"]) for item in samples)
     rtfs = sorted(float(item.get("segment_rtf", 0)) for item in samples)
@@ -111,6 +166,9 @@ def _live_public(session: dict) -> dict:
         "rtf_p50": percentile(rtfs, 0.50), "rtf_p95": percentile(rtfs, 0.95),
         "pending_segments": session.get("pending_segments", 0),
         "dropped_segments": session.get("dropped_segments", 0),
+        "ingest_pending_chunks": session.get("ingest_pending_chunks", 0),
+        "ingest_ready": session.get("ingest_ready", False),
+        "camera_connected": session.get("camera_connected", False),
         "realtime_stable": bool(samples) and (percentile(rtfs, 0.95) or 99) < 0.8
             and session.get("pending_segments", 0) <= 1,
     }
@@ -118,6 +176,8 @@ def _live_public(session: dict) -> dict:
 
 
 def _resolve_live_source(source: str) -> str:
+    if source.startswith(("http://127.0.0.1:", "http://localhost:")):
+        return source
     if source.startswith(("rtsp://", "rtmp://")) or source.endswith(".m3u8"):
         return source
     if source.startswith(("http://", "https://")):
@@ -171,12 +231,15 @@ def _native_live_process(session: dict) -> tuple[list[str], dict[str, str]]:
     elif mode == "interval":
         threshold = 1.1
 
-    command = [MAGE_CODEC_STREAM, _resolve_live_source(session["source"]),
+    source = session.get("ingest_url", session["source"])
+    command = [MAGE_CODEC_STREAM, _resolve_live_source(source),
                os.getenv("MAGE_MODEL", "/models/mage-vl-backbone-Q8_0.gguf"),
                os.getenv("MAGE_MMPROJ", "/models/mage-vit-mmproj-Q8_0.gguf"),
                STREAMMIND_EPFE, STREAMMIND_CLASSIFIER]
     window = session["window_seconds"]
     sample_fps = session["sample_fps"]
+    with _live_sessions_lock:
+        prompt_path = _write_live_prompt(session)
     env = os.environ.copy()
     env.update({
         "GGML_VK_VISIBLE_DEVICES": os.getenv("MAGE_LIVE_VULKAN_DEVICE", "0"),
@@ -188,12 +251,17 @@ def _native_live_process(session: dict) -> tuple[list[str], dict[str, str]]:
         "MAGE_QUEUE_GROUPS": str(session["max_pending_segments"]),
         "MAGE_QUEUE_POLICY": "latest" if session["drop_stale"] else "fifo",
         "MAGE_PROMPT": session["prompt"],
+        "MAGE_PROMPT_FILE": str(prompt_path),
         "MAGE_GATE_THRESHOLD": str(threshold),
         "MAGE_MIN_GAP_GROUPS": str(max(0, round(session["min_gap_seconds"] / window))),
         "MAGE_INTERVAL_GROUPS": str(max(1, round(session["interval_seconds"] / window)))
             if mode in {"interval", "hybrid"} else "0",
         "MAGE_MAX_TOKENS": str(session["max_tokens"]),
     })
+    if source.startswith("rtsp://"):
+        env["MAGE_RTSP_TRANSPORT"] = session["rtsp_transport"]
+    else:
+        env.pop("MAGE_RTSP_TRANSPORT", None)
     return command, env
 
 
@@ -234,11 +302,19 @@ def _run_live_session(session_id: str) -> None:
     global _llama_process
     process = None
     try:
+        session["startup"]["phase"] = "stopping_upload_runtime"
+        session["startup"]["runtime_switch_started"] = time.monotonic()
         _stop_upload_runtime()
+        session["startup"]["runtime_switch_finished"] = time.monotonic()
+        session["startup"]["phase"] = "preparing_native_runner"
         command, env = _native_live_process(session)
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, bufsize=1, env=env, start_new_session=True)
         session["process"] = process
+        session["startup"]["native_spawned"] = time.monotonic()
+        session["startup"]["phase"] = (
+            "waiting_for_camera" if session.get("camera_mode") else "opening_stream"
+        )
         stderr_tail: collections.deque[str] = collections.deque(maxlen=200)
 
         def drain_stderr() -> None:
@@ -267,6 +343,8 @@ def _run_live_session(session_id: str) -> None:
                 session["pending_segments"] = int(record.get("pending_segments", 0))
                 continue
             if record.get("event") == "canvas_group":
+                session["startup"].setdefault("first_canvas_group", time.monotonic())
+                session["startup"]["phase"] = "processing_first_window"
                 group_meta[int(record.get("segment", -1))] = record
                 continue
             if record.get("event") not in {None, "response", "suppressed"}:
@@ -283,6 +361,10 @@ def _run_live_session(session_id: str) -> None:
             meta = group_meta.pop(segment, {})
             result = _native_live_result(session, record, meta,
                                          decisions.get(segment, []), live_started)
+            session["startup"].setdefault("first_completed_window", time.monotonic())
+            if record.get("event") == "response":
+                session["startup"].setdefault("first_response", time.monotonic())
+            session["startup"]["phase"] = "streaming"
             session["results"].append(result)
             session["results"][:] = session["results"][-session["history_limit"]:]
             session["processed_segments"] += 1
@@ -306,6 +388,12 @@ def _run_live_session(session_id: str) -> None:
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
         session.pop("process", None)
+        prompt_path = session.pop("prompt_path", None)
+        if prompt_path:
+            Path(prompt_path).unlink(missing_ok=True)
+        if session.get("camera_mode"):
+            session["camera_connected"] = False
+            session["stop"].set()
         if session["status"] == "stopping":
             session["status"] = "stopped"
         with _runtime_switch_lock:
@@ -478,6 +566,12 @@ def system_metrics():
         "vram": vram,
         "model_pid": llama_pid,
         "settings": dict(_model_settings),
+        "limits": {
+            "upload_bytes": MAX_UPLOAD_BYTES,
+            "duration_seconds": MAX_DURATION_SECONDS,
+            "max_width": MAX_WIDTH,
+            "max_height": MAX_HEIGHT,
+        },
     }
 
 
@@ -909,7 +1003,8 @@ async def _save_upload(upload: UploadFile, destination: Path, limit: int = MAX_U
 @app.get("/health")
 def health():
     with _live_sessions_lock:
-        live_active = any(s["status"] in {"starting", "running", "stopping"}
+        live_active = any(not s.get("finished_at")
+                          and s["status"] in {"starting", "running", "stopping"}
                           for s in _live_sessions.values())
     if live_active:
         return JSONResponse({"status": "ok", "runtime": "live"})
@@ -1139,6 +1234,7 @@ async def analyze_prepared_video(
 @app.post("/v1/live/analyze-window")
 async def analyze_live_window(
     video: UploadFile = File(...),
+    prompt: str = Form(""),
     quality: int = Form(2),
     max_tokens: int = Form(256),
 ):
@@ -1149,6 +1245,8 @@ async def analyze_live_window(
     """
     if max_tokens < 32 or max_tokens > MAX_NEW_TOKENS:
         raise HTTPException(400, f"max_tokens must be between 32 and {MAX_NEW_TOKENS}")
+    if len(prompt) > MAX_PROMPT_CHARS:
+        raise HTTPException(400, "prompt is too long")
     temp_dir = Path(tempfile.mkdtemp(prefix="mage-live-"))
     path = temp_dir / "window.mp4"
     request_started = time.monotonic()
@@ -1161,16 +1259,18 @@ async def analyze_live_window(
         async with _preprocess_slots:
             bundle, preprocess_seconds, transcoded, normalize_seconds, canvas_count = await asyncio.to_thread(
                 _prepare_ephemeral_bundle, path, info["codec"], quality, temp_dir)
-        prompt = (
+        analysis_prompt = (
             "Analyze this surveillance video window. Count visible people and describe only "
             "observable scene/actions/text. Set alarm=true only for visible trespassing, forced "
             "entry, violence, theft, vandalism, fire, or another immediate safety threat. Ordinary "
             "presence, conversation, walking, television footage, and uncertainty are alarm=false. "
             "Keep scene/actions/text extremely brief; visible_text contains at most one important label."
         )
+        if prompt.strip():
+            analysis_prompt += f" User focus: {prompt.strip()}"
         async with _inference_slots:
             response = await asyncio.to_thread(
-                _infer, bundle, prompt, max_tokens, "input_video", "application/octet-stream",
+                _infer, bundle, analysis_prompt, max_tokens, "input_video", "application/octet-stream",
                 LIVE_DECISION_SCHEMA)
         raw = response["choices"][0]["message"].get("content", "")
         if response["choices"][0].get("finish_reason") == "length":
@@ -1206,6 +1306,93 @@ async def analyze_live_window(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _validate_live_settings(
+    prompt: str, mode: str, interval_seconds: float, min_gap_seconds: float,
+    window_seconds: float, sensitivity: float, quality: int, max_tokens: int,
+    rtsp_transport: str, max_pending_segments: int, sample_fps: float,
+) -> None:
+    if not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
+        raise HTTPException(400, "invalid prompt")
+    if mode not in {"interval", "every_change", "significant", "hybrid"}:
+        raise HTTPException(400, "invalid live policy mode")
+    if not 1 <= window_seconds <= 30 or not 1 <= interval_seconds <= 3600:
+        raise HTTPException(400, "maximum window must be 1..30 s and interval 1..3600 s")
+    if not 0 <= min_gap_seconds <= 3600 or not 0 <= sensitivity <= 1:
+        raise HTTPException(400, "invalid debounce or sensitivity")
+    if quality not in QUALITY_PRESETS or not 1 <= max_tokens <= MAX_NEW_TOKENS:
+        raise HTTPException(400, "invalid quality or max_tokens")
+    if rtsp_transport not in {"tcp", "udp"}:
+        raise HTTPException(400, "invalid RTSP transport")
+    if not 1 <= max_pending_segments <= 16:
+        raise HTTPException(400, "max_pending_segments must be between 1 and 16")
+    if not 1 <= sample_fps <= 30:
+        raise HTTPException(400, "sample_fps must be between 1 and 30")
+
+
+def _create_live_session(
+    *, source: str, prompt: str, mode: str, interval_seconds: float,
+    min_gap_seconds: float, window_seconds: float, sensitivity: float,
+    quality: int, max_tokens: int, rtsp_transport: str, drop_stale: bool,
+    max_pending_segments: int, sample_fps: float, camera_mode: bool = False,
+    camera_mime_type: str = "",
+) -> dict:
+    _validate_live_settings(prompt, mode, interval_seconds, min_gap_seconds,
+                            window_seconds, sensitivity, quality, max_tokens,
+                            rtsp_transport, max_pending_segments, sample_fps)
+    with _live_sessions_lock:
+        if any(not s.get("finished_at") for s in _live_sessions.values()):
+            raise HTTPException(409, "the previous live session is still cleaning up")
+    session_id = uuid.uuid4().hex
+    session = {
+        "id": session_id, "source": source.strip(), "prompt": prompt.strip(),
+        "mode": mode, "interval_seconds": interval_seconds,
+        "min_gap_seconds": min_gap_seconds, "window_seconds": window_seconds,
+        "sensitivity": sensitivity, "quality": quality, "max_tokens": max_tokens,
+        "rtsp_transport": rtsp_transport, "status": "starting",
+        "drop_stale": drop_stale, "max_pending_segments": max_pending_segments,
+        "sample_fps": sample_fps, "pipeline": "native-dcvc-rt",
+        "pending_segments": 0, "dropped_segments": 0,
+        "created_at": time.time(), "finished_at": None, "processed_segments": 0,
+        "results": [], "errors": [], "history_limit": 200,
+        "prompt_revision": 1, "prompt_updated_at": time.time(),
+        "startup": {"started": time.monotonic(), "phase": "creating"},
+        "stop": threading.Event(),
+        "camera_mode": camera_mode,
+    }
+    if camera_mode:
+        token = secrets.token_urlsafe(32)
+        session.update({
+            "camera_mime_type": camera_mime_type or "video/webm",
+            "camera_ingest_token": token,
+            "camera_queue": asyncio.Queue(maxsize=max(16, CAMERA_INGEST_QUEUE_CHUNKS)),
+            "ingest_pending_chunks": 0,
+            "ingest_ready": False,
+            "camera_connected": False,
+        })
+        session["ingest_url"] = (
+            f"http://127.0.0.1:8080/v1/live/camera-sessions/{session_id}/stream?token={token}")
+    thread = threading.Thread(target=_run_live_session, args=(session_id,), daemon=True)
+    session["thread"] = thread
+    with _live_sessions_lock:
+        _live_sessions[session_id] = session
+    thread.start()
+    return session
+
+
+def _request_live_stop(session: dict) -> None:
+    # Stop may be requested both by the browser and by its closing WebSocket.
+    # Once final cleanup has completed, a duplicate request must not resurrect
+    # the terminal session as "stopping" and block the next camera run.
+    if session.get("finished_at") is not None:
+        return
+    session["stop"].set()
+    if session["status"] not in {"stopped", "error"}:
+        session["status"] = "stopping"
+    process = session.get("process")
+    if process is not None and process.poll() is None:
+        os.killpg(process.pid, signal.SIGTERM)
+
+
 @app.post("/v1/live/sessions")
 async def start_live_session(
     source: str = Form(...),
@@ -1224,45 +1411,124 @@ async def start_live_session(
 ):
     if not source.strip() or len(source) > 4096:
         raise HTTPException(400, "invalid live source")
-    if not prompt.strip() or len(prompt) > MAX_PROMPT_CHARS:
-        raise HTTPException(400, "invalid prompt")
-    if mode not in {"interval", "every_change", "significant", "hybrid"}:
-        raise HTTPException(400, "invalid live policy mode")
-    if not 1 <= window_seconds <= 30 or not 1 <= interval_seconds <= 3600:
-        raise HTTPException(400, "maximum window must be 1..30 s and interval 1..3600 s")
-    if not 0 <= min_gap_seconds <= 3600 or not 0 <= sensitivity <= 1:
-        raise HTTPException(400, "invalid debounce or sensitivity")
-    if quality not in QUALITY_PRESETS or not 1 <= max_tokens <= MAX_NEW_TOKENS:
-        raise HTTPException(400, "invalid quality or max_tokens")
-    if rtsp_transport not in {"tcp", "udp"}:
-        raise HTTPException(400, "invalid RTSP transport")
-    if not 1 <= max_pending_segments <= 16:
-        raise HTTPException(400, "max_pending_segments must be between 1 and 16")
-    if not 1 <= sample_fps <= 30:
-        raise HTTPException(400, "sample_fps must be between 1 and 30")
-    with _live_sessions_lock:
-        if any(s["status"] in {"starting", "running", "stopping"} for s in _live_sessions.values()):
-            raise HTTPException(409, "another live session is already active")
-    session_id = uuid.uuid4().hex
-    session = {
-        "id": session_id, "source": source.strip(), "prompt": prompt.strip(),
-        "mode": mode, "interval_seconds": interval_seconds,
-        "min_gap_seconds": min_gap_seconds, "window_seconds": window_seconds,
-        "sensitivity": sensitivity, "quality": quality, "max_tokens": max_tokens,
-        "rtsp_transport": rtsp_transport, "status": "starting",
-        "drop_stale": drop_stale, "max_pending_segments": max_pending_segments,
-        "sample_fps": sample_fps, "pipeline": "native-dcvc-rt",
-        "pending_segments": 0, "dropped_segments": 0,
-        "created_at": time.time(), "finished_at": None, "processed_segments": 0,
-        "results": [], "errors": [], "history_limit": 200,
-        "stop": threading.Event(),
-    }
-    thread = threading.Thread(target=_run_live_session, args=(session_id,), daemon=True)
-    session["thread"] = thread
-    with _live_sessions_lock:
-        _live_sessions[session_id] = session
-    thread.start()
+    session = _create_live_session(
+        source=source.strip(), prompt=prompt, mode=mode, interval_seconds=interval_seconds,
+        min_gap_seconds=min_gap_seconds, window_seconds=window_seconds,
+        sensitivity=sensitivity, quality=quality, max_tokens=max_tokens,
+        rtsp_transport=rtsp_transport, drop_stale=drop_stale,
+        max_pending_segments=max_pending_segments, sample_fps=sample_fps)
     return _live_public(session)
+
+
+@app.post("/v1/live/camera-sessions")
+async def start_camera_live_session(
+    prompt: str = Form(...),
+    mode: str = Form("hybrid"),
+    interval_seconds: float = Form(15),
+    min_gap_seconds: float = Form(4),
+    window_seconds: float = Form(4),
+    sensitivity: float = Form(0.7),
+    quality: int = Form(2),
+    max_tokens: int = Form(128),
+    drop_stale: bool = Form(True),
+    max_pending_segments: int = Form(1),
+    sample_fps: float = Form(8),
+    mime_type: str = Form("video/webm"),
+):
+    if not mime_type.startswith("video/webm"):
+        raise HTTPException(400, "browser camera must provide WebM video")
+    session = _create_live_session(
+        source="camera://browser", prompt=prompt, mode=mode, interval_seconds=interval_seconds,
+        min_gap_seconds=min_gap_seconds, window_seconds=window_seconds,
+        sensitivity=sensitivity, quality=quality, max_tokens=max_tokens,
+        rtsp_transport="tcp", drop_stale=drop_stale,
+        max_pending_segments=max_pending_segments, sample_fps=sample_fps,
+        camera_mode=True, camera_mime_type=mime_type)
+    public = _live_public(session)
+    public["camera_ingest_path"] = (
+        f"/v1/live/camera-sessions/{session['id']}/ingest?token={session['camera_ingest_token']}")
+    return public
+
+
+@app.get("/v1/live/camera-sessions/{session_id}/stream")
+async def stream_camera_media(session_id: str, token: str):
+    with _live_sessions_lock:
+        session = _live_sessions.get(session_id)
+        if (session is None or not session.get("camera_mode")
+                or not secrets.compare_digest(token, session.get("camera_ingest_token", ""))):
+            raise HTTPException(404, "camera session not found")
+        queue = session["camera_queue"]
+        session["ingest_ready"] = True
+        session["startup"].setdefault("ingest_ready", time.monotonic())
+        session["startup"]["phase"] = "receiving_camera"
+
+    async def media_chunks():
+        while not session["stop"].is_set() or not queue.empty():
+            try:
+                chunk = await asyncio.wait_for(queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+            with _live_sessions_lock:
+                session["ingest_pending_chunks"] = queue.qsize()
+                if "first_ingest_dequeued" not in session["startup"]:
+                    session["startup"]["first_ingest_dequeued"] = time.monotonic()
+                    if "first_canvas_group" not in session["startup"]:
+                        session["startup"]["phase"] = "collecting_first_window"
+            yield chunk
+
+    return StreamingResponse(media_chunks(), media_type=session["camera_mime_type"],
+                             headers={"Cache-Control": "no-store"})
+
+
+@app.websocket("/v1/live/camera-sessions/{session_id}/ingest")
+async def ingest_camera_media(websocket: WebSocket, session_id: str, token: str):
+    with _live_sessions_lock:
+        session = _live_sessions.get(session_id)
+        valid = (session is not None and session.get("camera_mode")
+                 and secrets.compare_digest(token, session.get("camera_ingest_token", "")))
+    if not valid:
+        await websocket.close(code=1008)
+        return
+    origin = websocket.headers.get("origin", "")
+    if origin and origin not in {"http://127.0.0.1:8080", "http://localhost:8080"}:
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    with _live_sessions_lock:
+        session["camera_connected"] = True
+        session["startup"].setdefault("camera_connected", time.monotonic())
+        session["startup"]["phase"] = "receiving_camera"
+    try:
+        while not session["stop"].is_set():
+            chunk = await websocket.receive_bytes()
+            if not chunk or len(chunk) > CAMERA_MAX_CHUNK_BYTES:
+                raise RuntimeError("camera stream chunk is invalid or too large")
+            queue = session["camera_queue"]
+            while not session["stop"].is_set():
+                try:
+                    queue.put_nowait(chunk)
+                    with _live_sessions_lock:
+                        session["ingest_pending_chunks"] = queue.qsize()
+                        session["startup"].setdefault("first_camera_chunk", time.monotonic())
+                        session["startup"]["ingest_queue_peak"] = max(
+                            int(session["startup"].get("ingest_queue_peak", 0)), queue.qsize())
+                    break
+                except asyncio.QueueFull:
+                    with _live_sessions_lock:
+                        session["startup"].setdefault("ingest_backpressure", time.monotonic())
+                    await asyncio.sleep(0.05)
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        with _live_sessions_lock:
+            session["errors"].append({"timestamp": time.time(), "message": str(exc)[:500]})
+    finally:
+        with _live_sessions_lock:
+            session["camera_connected"] = False
+            if not session["stop"].is_set():
+                session["errors"].append({"timestamp": time.time(),
+                                          "message": "browser camera connection ended"})
+                _request_live_stop(session)
 
 
 @app.get("/v1/live/sessions/{session_id}")
@@ -1280,10 +1546,29 @@ def get_live_session(session_id: str, after_segment: int = -1):
 def get_active_live_session():
     with _live_sessions_lock:
         active = next((s for s in _live_sessions.values()
-                       if s["status"] in {"starting", "running", "stopping"}), None)
+                       if not s.get("finished_at")
+                       and s["status"] in {"starting", "running", "stopping"}), None)
         if active is None:
             return {"active": False}
         return {"active": True, "session": _live_public(active)}
+
+
+@app.post("/v1/live/sessions/{session_id}/prompt")
+def update_live_prompt(session_id: str, prompt: str = Form(...)):
+    prompt = prompt.strip()
+    if not prompt or len(prompt) > MAX_PROMPT_CHARS:
+        raise HTTPException(400, "invalid prompt")
+    with _live_sessions_lock:
+        session = _live_sessions.get(session_id)
+        if session is None:
+            raise HTTPException(404, "live session not found")
+        if session["status"] not in {"starting", "running"}:
+            raise HTTPException(409, "live session is not active")
+        session["prompt"] = prompt
+        session["prompt_revision"] = int(session.get("prompt_revision", 0)) + 1
+        session["prompt_updated_at"] = time.time()
+        _write_live_prompt(session)
+        return _live_public(session)
 
 
 @app.post("/v1/live/sessions/{session_id}/stop")
@@ -1292,9 +1577,5 @@ def stop_live_session(session_id: str):
         session = _live_sessions.get(session_id)
         if session is None:
             raise HTTPException(404, "live session not found")
-        session["stop"].set()
-        session["status"] = "stopping"
-        process = session.get("process")
-        if process is not None and process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
+        _request_live_stop(session)
         return _live_public(session)

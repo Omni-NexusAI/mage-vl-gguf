@@ -389,12 +389,13 @@ new file mode 100644
 index 000000000..0abe1b4e5
 --- /dev/null
 +++ b/examples/mage-codec-stream/mage-codec-decoder.cpp
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,183 @@
 +#include "mage-codec-decoder.h"
 +
 +extern "C" {
 +#include <libavcodec/avcodec.h>
 +#include <libavformat/avformat.h>
++#include <libavutil/dict.h>
 +#include <libavutil/error.h>
 +#include <libavutil/frame.h>
 +#if __has_include(<libavutil/mage_bitcost.h>)
@@ -510,7 +511,14 @@ index 000000000..0abe1b4e5
 +                                       bool require_codec_bitcost)
 +    : pimpl(new impl) {
 +    pimpl->require_codec_bitcost = require_codec_bitcost;
-+    int ret = avformat_open_input(&pimpl->format, source.c_str(), nullptr, nullptr);
++    AVDictionary * options = nullptr;
++    if (source.rfind("rtsp://", 0) == 0) {
++        if (const char * transport = std::getenv("MAGE_RTSP_TRANSPORT")) {
++            av_dict_set(&options, "rtsp_transport", transport, 0);
++        }
++    }
++    int ret = avformat_open_input(&pimpl->format, source.c_str(), nullptr, &options);
++    av_dict_free(&options);
 +    if (ret < 0) throw ffmpeg_error("open stream", ret);
 +    ret = avformat_find_stream_info(pimpl->format, nullptr);
 +    if (ret < 0) throw ffmpeg_error("read stream metadata", ret);
@@ -615,7 +623,7 @@ new file mode 100644
 index 000000000..4e12114f2
 --- /dev/null
 +++ b/examples/mage-codec-stream/mage-codec-stream.cpp
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,363 @@
 +#include "mage-codec-decoder.h"
 +#include "mage-codec-canvas.h"
 +#include "mage-dcvc-runtime.h"
@@ -632,6 +640,7 @@ index 000000000..4e12114f2
 +#include <cmath>
 +#include <cstdlib>
 +#include <fstream>
++#include <iterator>
 +#include <functional>
 +#include <chrono>
 +#include <atomic>
@@ -861,7 +870,18 @@ index 000000000..4e12114f2
 +        mtmd::context_ptr vision(nullptr);
 +        std::unique_ptr<llama_model, decltype(&llama_model_free)> epfe(nullptr, llama_model_free), classifier(nullptr, llama_model_free);
 +        std::unique_ptr<epfe_session> epfe_state;
-+        const char * prompt_env=std::getenv("MAGE_PROMPT"); const std::string user_prompt=prompt_env?prompt_env:"";
++        const char * prompt_env=std::getenv("MAGE_PROMPT");
++        const std::string fallback_prompt=prompt_env?prompt_env:"";
++        const char * prompt_file_env=std::getenv("MAGE_PROMPT_FILE");
++        const std::string prompt_file=prompt_file_env?prompt_file_env:"";
++        auto current_prompt=[&]{
++            if(prompt_file.empty())return fallback_prompt;
++            std::ifstream input(prompt_file,std::ios::binary);
++            if(!input)return fallback_prompt;
++            std::string value((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
++            while(!value.empty()&&(value.back()=='\n'||value.back()=='\r'))value.pop_back();
++            return value.empty()?fallback_prompt:value;
++        };
 +        if (argc >= 4) {
 +            const auto load_started=bench_clock::now();
 +            llama_backend_init();
@@ -943,6 +963,7 @@ index 000000000..4e12114f2
 +                if(triggered)last_generated_group=queued.index;
 +                return triggered;
 +            };
++            const std::string user_prompt=current_prompt();
 +            const vision_result encoded = vision ? encode_mtmd_bundle(vision.get(), model.get(), media, user_prompt,gate_before_generation) : vision_result{};
 +            generation_ms+=encoded.generation_ms;
 +            mtmd_bitmap_free(media);

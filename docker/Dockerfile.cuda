@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 ARG CUDA_VERSION=12.8.1
 ARG UBUNTU_VERSION=24.04
+ARG RUNTIME_BASE=mage-vl-llama-cuda:runtime-cache
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -15,32 +16,38 @@ ENV LDFLAGS=-Wl,-rpath-link,/usr/local/cuda/targets/x86_64-linux/lib/stubs
 RUN git clone --filter=blob:none https://github.com/ggml-org/llama.cpp.git \
     && cd llama.cpp \
     && git checkout "${LLAMA_CPP_COMMIT}"
-COPY patches/llama.cpp-mage-native-streammind.patch patches/0006-feat-add-native-Mage-codec-streaming-and-DCVC-RT.patch /src/
-RUN cd llama.cpp && git apply --check /src/llama.cpp-mage-native-streammind.patch \
+COPY patches/llama.cpp-mage-native-streammind.patch patches/0006-feat-add-native-Mage-codec-streaming-and-DCVC-RT.patch patches/0007-fix-cuda-round-even.patch /src/
+RUN sed -i 's/\r$//' /src/llama.cpp-mage-native-streammind.patch /src/0006-feat-add-native-Mage-codec-streaming-and-DCVC-RT.patch \
+    && cd llama.cpp && git apply --check /src/llama.cpp-mage-native-streammind.patch \
     && git apply /src/llama.cpp-mage-native-streammind.patch \
     && git apply --check /src/0006-feat-add-native-Mage-codec-streaming-and-DCVC-RT.patch \
-    && git apply /src/0006-feat-add-native-Mage-codec-streaming-and-DCVC-RT.patch
+    && git apply /src/0006-feat-add-native-Mage-codec-streaming-and-DCVC-RT.patch \
+    && git apply --check /src/0007-fix-cuda-round-even.patch \
+    && git apply /src/0007-fix-cuda-round-even.patch
 RUN ln -s libcuda.so /usr/local/cuda/targets/x86_64-linux/lib/stubs/libcuda.so.1
+# The native DCVC graph contains UNARY nodes that this pinned CUDA graph
+# capturer accepts during compatibility checking but cannot capture safely.
+# Disable CUDA graphs at compile time for this patched runtime; ordinary CUDA
+# kernels remain enabled and are still confined by CUDA_VISIBLE_DEVICES.
+RUN sed -i 's/^#define USE_CUDA_GRAPH$/\/\/ CUDA graphs disabled for Mage DCVC native streaming/' \
+        llama.cpp/ggml/src/ggml-cuda/common.cuh \
+    && ! grep -q '^#define USE_CUDA_GRAPH$' llama.cpp/ggml/src/ggml-cuda/common.cuh
 RUN cmake -S llama.cpp -B llama.cpp/build -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_NATIVE=OFF \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_CUDA=ON -DGGML_NATIVE=OFF \
         -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=ON \
         -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
     && cmake --build llama.cpp/build --target llama-server llama-mtmd-cli llama-streammind-e2e llama-mage-codec-stream llama-cli llama-bench llama-quantize
 
-FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION}
-ARG DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl ffmpeg libgomp1 libstdc++6 python3 python3-pip python3-venv util-linux \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --create-home --uid 10001 llama \
-    && mkdir -p /opt/mage /cache \
-    && chown -R llama:llama /opt/mage /cache
+# The local runtime-cache tag is the previously verified CUDA runtime. Reusing
+# it preserves the pinned Python dependencies during native-only rebuilds, so a
+# transient package-index throttle cannot block an otherwise complete compile.
+FROM ${RUNTIME_BASE}
 COPY --from=build /src/llama.cpp/build/bin/ /opt/llama/bin/
 COPY gateway/requirements.txt /opt/mage/requirements.txt
-RUN python3 -m pip install --break-system-packages --no-cache-dir -r /opt/mage/requirements.txt
 COPY gateway/mage_gateway.py gateway/frontend.html tools/pack_mage_codec.py tools/streammind_native.py tools/live_codec_stream.py tools/incremental_readiness.py /opt/mage/
 COPY docker/entrypoint.sh /opt/mage/entrypoint.sh
-RUN chmod 0755 /opt/mage/entrypoint.sh
+RUN sed -i 's/\r$//' /opt/mage/entrypoint.sh \
+    && chmod 0755 /opt/mage/entrypoint.sh
 ENV PATH=/opt/llama/bin:${PATH} \
     LD_LIBRARY_PATH=/opt/llama/bin \
     HOME=/home/llama \

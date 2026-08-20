@@ -1,0 +1,76 @@
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -113,6 +113,10 @@ static __device__ __forceinline__ float op_round(float x) {
+     return round(x);
+ }
+ 
++static __device__ __forceinline__ float op_round_even(float x) {
++    return nearbyintf(x);
++}
++
+ static __device__ __forceinline__ float op_trunc(float x) {
+     return trunc(x);
+ }
+@@ -247,6 +251,10 @@ void ggml_cuda_op_round(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_op_unary<op_round>(ctx, dst);
+ }
+ 
++void ggml_cuda_op_round_even(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    ggml_cuda_op_unary<op_round_even>(ctx, dst);
++}
++
+ void ggml_cuda_op_trunc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_op_unary<op_trunc>(ctx, dst);
+ }
+diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
+--- a/ggml/src/ggml-cuda/unary.cuh
++++ b/ggml/src/ggml-cuda/unary.cuh
+@@ -77,6 +77,8 @@ void ggml_cuda_op_ceil(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ void ggml_cuda_op_round(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
++void ggml_cuda_op_round_even(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
+ void ggml_cuda_op_trunc(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ void ggml_cuda_op_reglu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2135,6 +2135,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, ggml_tens
+                 case GGML_UNARY_OP_ROUND:
+                     ggml_cuda_op_round(ctx, dst);
+                     break;
++                case GGML_UNARY_OP_ROUND_EVEN:
++                    ggml_cuda_op_round_even(ctx, dst);
++                    break;
+                 case GGML_UNARY_OP_TRUNC:
+                     ggml_cuda_op_trunc(ctx, dst);
+                     break;
+@@ -4860,6 +4863,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const gg
+                 case GGML_UNARY_OP_FLOOR:
+                 case GGML_UNARY_OP_CEIL:
+                 case GGML_UNARY_OP_ROUND:
++                case GGML_UNARY_OP_ROUND_EVEN:
+                 case GGML_UNARY_OP_TRUNC:
+                     // TODO: should become:
+                     //return ggml_is_contiguous_rows(op->src[0]);
+diff --git a/ggml/src/ggml-cuda/binbcast.cu b/ggml/src/ggml-cuda/binbcast.cu
+--- a/ggml/src/ggml-cuda/binbcast.cu
++++ b/ggml/src/ggml-cuda/binbcast.cu
+@@ -418,8 +418,12 @@ static void ggml_cuda_op_bin_bcast(
+-    if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
++    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+         op()(src0, src1, dst, (const float *)src0_dd, (const float *)src1_dd, (float *)dst_dd, stream);
++    } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
++        op()(src0, src1, dst, (const float *)src0_dd, (const half *)src1_dd, (float *)dst_dd, stream);
+     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
+         op()(src0, src1, dst, (const half *) src0_dd, (const half *)src1_dd, (half *) dst_dd, stream);
+     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
+         op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (half *) dst_dd, stream);
+-    } else if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
++    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
++        op()(src0, src1, dst, (const half *) src0_dd, (const half *)src1_dd, (float *)dst_dd, stream);
++    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+         op()(src0, src1, dst, (const half *) src0_dd, (const float *)src1_dd, (float *)dst_dd, stream);

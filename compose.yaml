@@ -78,6 +78,8 @@ services:
       - host.docker.internal:host-gateway
     environment:
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-1}
+      GGML_CUDA_DISABLE_GRAPHS: "1"
       MAGE_MODEL: /models/${GGUF_FILE:-mage-vl-backbone-Q8_0.gguf}
       MAGE_MMPROJ: /models/${MMPROJ_FILE:-mage-vit-mmproj-Q8_0.gguf}
       MAGE_STREAMMIND_EPFE: /models/${STREAMMIND_EPFE_FILE:-mage-streammind-epfe-Q8_0.gguf}

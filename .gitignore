@@ -9,3 +9,4 @@ cache/
 build/
 __pycache__/
 *.pyc
+.claude/.scratch/
